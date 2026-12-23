@@ -31,6 +31,7 @@ Documents are shown as readable text with their headings, tables and pictures, n
 | + − 0 1 | Larger, smaller, fit, actual size |
 | Ctrl+F | Find |
 | R S P | Rotate, slideshow, play or pause |
+| Ctrl+Page Up, Ctrl+Page Down | Previous or next sheet |
 | U | Source of Markdown and HTML |
 | I B | Details, files in the folder |
 | F | Full screen |

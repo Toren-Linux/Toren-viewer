@@ -71,6 +71,8 @@ struct View {
     width: f32,
     source: bool,
     sheet: usize,
+    /// Bring the chosen sheet's name into view.
+    sheet_moved: bool,
     cell: Option<(usize, usize)>,
     closed: HashSet<usize>,
     frame: usize,
@@ -102,6 +104,7 @@ impl View {
             width: 0.0,
             source: false,
             sheet: 0,
+            sheet_moved: false,
             cell: None,
             closed: HashSet::new(),
             frame: 0,
@@ -422,6 +425,15 @@ impl Viewer {
         }
         if hit(none, Key::Num1) {
             self.view.zoom = 1.0;
+        }
+        let sheets = match self.loaded.as_ref().map(|l| &l.doc) {
+            Some(Doc::Tables(s)) => s.len(),
+            _ => 0,
+        };
+        for (key, step) in [(Key::PageUp, sheets.saturating_sub(1)), (Key::PageDown, 1)] {
+            if sheets > 1 && hit(command, key) {
+                self.show_sheet((self.view.sheet + step) % sheets);
+            }
         }
         if hit(none, Key::R) {
             self.act(ctx, Act::Turn);
@@ -1079,21 +1091,7 @@ impl Viewer {
 
     fn tables(&mut self, ui: &mut Ui, sheets: &[crate::table::Sheet]) {
         if sheets.len() > 1 {
-            ScrollArea::horizontal().id_salt("sheets").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    for (i, s) in sheets.iter().enumerate() {
-                        let on = i == self.view.sheet;
-                        let words = RichText::new(&s.name).color(if on { self.theme.on_accent } else { self.theme.ink });
-                        let fill = if on { self.theme.accent } else { self.theme.raised };
-                        if ui.add(egui::Button::new(words).fill(fill)).clicked() {
-                            (self.view.sheet, self.view.cell) = (i, None);
-                            self.view.hits.clear();
-                        }
-                    }
-                });
-            });
-            ui.add_space(4.0);
+            self.sheet_tabs(ui, sheets);
         }
         let Some(sheet) = sheets.get(self.view.sheet) else {
             ui.centered_and_justified(|ui| ui.label("There is nothing in this file"));
@@ -1117,7 +1115,9 @@ impl Viewer {
             area = area.vertical_scroll_offset((go as f32 * row - ui.available_height() / 3.0).max(0.0));
         }
         let mut picked = None;
-        area.show_rows(ui, row, sheet.rows.len(), |ui, range| {
+        // a sheet without column names gets letters, in a line of their own
+        let letters = usize::from(!sheet.head);
+        area.show_rows(ui, row, sheet.rows.len() + letters, |ui, range| {
             scroll_keys(ui);
             ui.set_min_width(whole);
             let seen = ui.clip_rect();
@@ -1142,9 +1142,9 @@ impl Viewer {
                     clipped(ui, cell.shrink2(vec2(10.0, 0.0)), words, font, self.theme.ink);
                 }
             };
-            let first = range.start;
             for r in range {
                 let (rect, response) = ui.allocate_exact_size(vec2(whole.max(ui.available_width()), row), Sense::click());
+                let Some(r) = r.checked_sub(letters) else { continue };
                 if r % 2 == 1 {
                     ui.painter().rect_filled(rect, 0.0, self.theme.surface);
                 }
@@ -1160,16 +1160,117 @@ impl Viewer {
                 }
             }
             // the column names stay while the rows move
-            if sheet.head && first > 0 {
-                let left = ui.min_rect().left();
-                let rect = Rect::from_min_size(pos2(left, seen.top()), vec2(whole.max(seen.width()), row));
-                ui.painter().rect_filled(rect, 0.0, self.theme.raised);
+            let left = ui.min_rect().left();
+            let rect = Rect::from_min_size(pos2(left, seen.top()), vec2(whole.max(seen.width()), row));
+            ui.painter().rect_filled(rect, 0.0, self.theme.raised);
+            if sheet.head && !sheet.rows.is_empty() {
                 head(ui, rect, 0, true);
+            } else {
+                let mut x = left + gutter;
+                for (c, w) in widths.iter().enumerate() {
+                    let on = self.view.cell.is_some_and(|cell| cell.1 == c);
+                    let colour = if on { self.theme.accent } else { self.theme.dim };
+                    let font = FontId::proportional(self.text_size * 0.85);
+                    ui.painter().text(pos2(x + 10.0, rect.center().y), Align2::LEFT_CENTER, column_name(c), font, colour);
+                    x += w;
+                }
             }
+            ui.painter().hline(seen.x_range(), rect.bottom(), Stroke::new(1.0_f32, self.theme.line));
         });
         if let Some(cell) = picked {
             self.view.cell = cell;
         }
+    }
+
+    fn show_sheet(&mut self, i: usize) {
+        (self.view.sheet, self.view.cell) = (i, None);
+        self.view.sheet_moved = true;
+        self.search();
+    }
+
+    /// One line of names under the toolbar: it slides, fades where more follow,
+    /// and a menu lists them all.
+    fn sheet_tabs(&mut self, ui: &mut Ui, sheets: &[crate::table::Sheet]) {
+        const HIGH: f32 = 38.0;
+        let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), HIGH), Sense::hover());
+        ui.painter().rect_filled(strip, 0.0, self.theme.surface);
+        ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, Stroke::new(1.0_f32, self.theme.line));
+        let mut picked = None;
+
+        let menu = Rect::from_min_max(pos2(strip.right() - 104.0, strip.top()), strip.max).shrink2(vec2(8.0, 5.0));
+        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(menu).layout(Layout::right_to_left(Align::Center)));
+        let words = RichText::new(format!("{} sheets", sheets.len())).size(12.5).color(self.theme.dim);
+        corner.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        corner.menu_button(words, |ui| {
+            ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                for (i, s) in sheets.iter().enumerate() {
+                    if ui.selectable_label(i == self.view.sheet, &s.name).clicked() {
+                        picked = Some(i);
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+
+        let room = Rect::from_min_max(strip.min, pos2(strip.right() - 108.0, strip.bottom()));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center)));
+        inner.set_clip_rect(room.intersect(ui.clip_rect()));
+        // a wheel over the names slides them
+        let wheel = if inner.rect_contains_pointer(room) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let hidden = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
+        let out = ScrollArea::horizontal().id_salt("sheets").scroll_bar_visibility(hidden).show(&mut inner, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(8.0);
+            for (i, s) in sheets.iter().enumerate() {
+                let on = i == self.view.sheet;
+                let font = if on { FontId::new(13.5, theme::strong()) } else { FontId::proportional(13.5) };
+                let galley = ui.fonts(|f| f.layout_no_wrap(s.name.clone(), font, Color32::PLACEHOLDER));
+                let (tab, response) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, HIGH), Sense::click());
+                if response.hovered() && !on {
+                    ui.painter().rect_filled(tab.shrink2(vec2(2.0, 6.0)), self.round(), self.theme.hover);
+                }
+                let ink = if on { self.theme.accent } else if response.hovered() { self.theme.ink } else { self.theme.dim };
+                ui.painter().galley(tab.center() - galley.size() / 2.0, galley, ink);
+                if on {
+                    let line = Rect::from_min_max(pos2(tab.left() + 10.0, tab.bottom() - 3.0), pos2(tab.right() - 10.0, tab.bottom()));
+                    ui.painter().rect_filled(line, 2.0, self.theme.accent);
+                    if self.view.sheet_moved {
+                        ui.scroll_to_rect(tab.expand2(vec2(40.0, 0.0)), None);
+                    }
+                }
+                if response.clicked() {
+                    picked = Some(i);
+                }
+            }
+            ui.add_space(8.0);
+            if wheel != 0.0 {
+                ui.scroll_with_delta(vec2(wheel, 0.0));
+            }
+        });
+        self.view.sheet_moved = false;
+        let more = out.content_size.x - room.width() - out.state.offset.x;
+        for (left, on) in [(true, out.state.offset.x > 1.0), (false, more > 1.0)] {
+            if on {
+                self.fade(ui, room, left);
+            }
+        }
+        if let Some(i) = picked {
+            self.show_sheet(i);
+        }
+    }
+
+    /// Lets one end of `room` run out into the toolbar's colour.
+    fn fade(&self, ui: &Ui, room: Rect, left: bool) {
+        const WIDE: f32 = 36.0;
+        let (edge, inside) = if left { (room.left(), room.left() + WIDE) } else { (room.right(), room.right() - WIDE) };
+        let mut mesh = egui::Mesh::default();
+        for (x, colour) in [(edge, self.theme.surface), (inside, Color32::TRANSPARENT)] {
+            mesh.colored_vertex(pos2(x, room.top()), colour);
+            mesh.colored_vertex(pos2(x, room.bottom() - 1.0), colour);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 2, 3);
+        ui.painter().add(mesh);
     }
 
     fn listing(&mut self, ui: &mut Ui, entries: &[crate::archive::Entry], acts: &mut Vec<Act>) {
@@ -1648,6 +1749,18 @@ fn siblings(path: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// A, B … Z, AA, AB, as spreadsheets name their columns.
+fn column_name(mut c: usize) -> String {
+    let mut name = String::new();
+    loop {
+        name.insert(0, (b'A' + (c % 26) as u8) as char);
+        if c < 26 {
+            return name;
+        }
+        c = c / 26 - 1;
+    }
+}
+
 fn since(ago: Duration) -> String {
     let s = ago.as_secs();
     let (n, unit) = match s {
@@ -1658,4 +1771,15 @@ fn since(ago: Duration) -> String {
         _ => (s / 31_536_000, "year"),
     };
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_are_named_as_in_a_spreadsheet() {
+        let names: Vec<String> = [0, 25, 26, 51, 52, 701, 702].map(column_name).into();
+        assert_eq!(names, ["A", "Z", "AA", "AZ", "BA", "ZZ", "AAA"]);
+    }
 }
