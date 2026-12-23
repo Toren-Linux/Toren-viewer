@@ -1,0 +1,69 @@
+//! Toren Viewer: opens almost any file, read-only, in one window.
+
+mod app;
+mod archive;
+mod doc;
+mod html;
+mod markdown;
+mod media;
+mod mesh;
+mod office;
+mod pages;
+mod picture;
+mod table;
+mod text;
+mod theme;
+
+use std::path::PathBuf;
+
+use eframe::egui;
+
+const USAGE: &str = "Usage: toren-viewer FILE\n\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in the default app.";
+
+fn main() -> eframe::Result<()> {
+    let mut path = None;
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--version" | "-V") => {
+                println!("toren-viewer {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            // read a file without a window: which reader took it, for tests and bug reports
+            Some("--check") => {}
+            _ => path = Some(PathBuf::from(arg)),
+        }
+    }
+    let path = path.map(|p| std::path::absolute(&p).unwrap_or(p));
+    if std::env::args_os().any(|a| a == "--check") {
+        let Some(path) = path else {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        };
+        let loaded = doc::load(&path);
+        let mut summary = loaded.summary();
+        if let doc::Doc::Pages(p) = &loaded.doc {
+            p.request(0, 1.0, &egui::Context::default());
+            let drawn = p.ready.recv().ok().and_then(|r| r.2);
+            summary += &drawn.map_or("; not drawn".into(), |i| format!("; first page {}x{}", i.size[0], i.size[1]));
+        }
+        println!("{}\t{summary}", loaded.doc.kind());
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Toren Viewer")
+            .with_app_id("org.toren.viewer")
+            .with_inner_size([1040.0, 760.0])
+            .with_min_inner_size([420.0, 320.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Toren Viewer",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::Viewer::new(cc, path)))),
+    )
+}

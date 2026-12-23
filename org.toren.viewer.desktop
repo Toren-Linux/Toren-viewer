@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Toren Viewer
+GenericName=File Viewer
+Comment=Open almost any file
+Exec=toren-viewer %f
+Icon=org.toren.viewer
+Terminal=false
+Categories=Utility;Viewer;
+Keywords=preview;image;pdf;document;archive;
+StartupWMClass=org.toren.viewer

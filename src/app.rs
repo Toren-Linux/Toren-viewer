@@ -1,0 +1,1409 @@
+//! The window: what is shown, the tools around it, and the keys.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::text::{LayoutJob, TextFormat};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, pos2, vec2,
+};
+
+use crate::doc::{self, Block, Doc, Loaded, Spans, human};
+use crate::text::Text;
+use crate::theme::{self, Theme};
+use crate::{media, office, picture};
+
+mod ico {
+    pub const LIST: &str = "\u{f114}";
+    pub const PREV: &str = "\u{e5cb}";
+    pub const NEXT: &str = "\u{e5cc}";
+    pub const DOWN: &str = "\u{e5cf}";
+    pub const FIND: &str = "\u{e8b6}";
+    pub const IN: &str = "\u{e145}";
+    pub const OUT: &str = "\u{e15b}";
+    pub const FIT: &str = "\u{ea10}";
+    pub const TURN: &str = "\u{e41a}";
+    pub const INFO: &str = "\u{e88e}";
+    pub const OPEN: &str = "\u{e89e}";
+    pub const FULL: &str = "\u{e5d0}";
+    pub const CODE: &str = "\u{e86f}";
+    pub const PLAY: &str = "\u{e037}";
+    pub const PAUSE: &str = "\u{e034}";
+    pub const SHOW: &str = "\u{e41b}";
+    pub const COPY: &str = "\u{e14d}";
+    pub const FOLDER: &str = "\u{e2c7}";
+    pub const PICTURE: &str = "\u{e3f4}";
+    pub const MOVIE: &str = "\u{e02c}";
+    pub const MUSIC: &str = "\u{e405}";
+    pub const ZIP: &str = "\u{eb2c}";
+    pub const TABLE: &str = "\u{e265}";
+    pub const PAGES: &str = "\u{e415}";
+    pub const TEXT: &str = "\u{e873}";
+    pub const FILE: &str = "\u{e24d}";
+}
+
+/// What the user did to the current file's view.
+struct View {
+    /// 0 fits the window.
+    zoom: f32,
+    pan: Vec2,
+    turns: u8,
+    textures: HashMap<usize, TextureHandle>,
+    /// Pages: the scale each texture was drawn at, and the ones on their way.
+    scales: HashMap<usize, f32>,
+    asked: HashMap<usize, f32>,
+    page: usize,
+    heights: Vec<f32>,
+    width: f32,
+    source: bool,
+    sheet: usize,
+    cell: Option<(usize, usize)>,
+    closed: HashSet<usize>,
+    frame: usize,
+    since: Instant,
+    paused: bool,
+    look: (f32, f32),
+    drawn: (f32, f32, f32, usize, usize),
+    find: Option<String>,
+    focus_find: bool,
+    hits: Vec<usize>,
+    hit: usize,
+    go: Option<usize>,
+}
+
+impl View {
+    fn new() -> Self {
+        Self {
+            zoom: 0.0,
+            pan: Vec2::ZERO,
+            turns: 0,
+            textures: HashMap::new(),
+            scales: HashMap::new(),
+            asked: HashMap::new(),
+            page: 0,
+            heights: Vec::new(),
+            width: 0.0,
+            source: false,
+            sheet: 0,
+            cell: None,
+            closed: HashSet::new(),
+            frame: 0,
+            since: Instant::now(),
+            paused: false,
+            look: (0.6, 0.45),
+            drawn: (0.0, 0.0, 0.0, 0, 0),
+            find: None,
+            focus_find: false,
+            hits: Vec::new(),
+            hit: 0,
+            go: None,
+        }
+    }
+}
+
+pub struct Viewer {
+    theme: Theme,
+    icons: bool,
+    path: PathBuf,
+    size: u64,
+    siblings: Vec<PathBuf>,
+    loaded: Option<Loaded>,
+    view: View,
+    generation: u64,
+    started: Instant,
+    send: Sender<(u64, PathBuf, Loaded)>,
+    receive: Receiver<(u64, PathBuf, Loaded)>,
+    /// The next picture, read before it is asked for.
+    ahead: Option<(PathBuf, Loaded)>,
+    list: bool,
+    info: bool,
+    full: bool,
+    show: Option<Instant>,
+    text_size: f32,
+    message: Option<(String, Instant)>,
+}
+
+enum Act {
+    Open(PathBuf),
+    Step(isize),
+    Zoom(f32),
+    Fit,
+    Turn,
+    Find,
+    Default,
+    Folder,
+    Play,
+    CopyPath,
+    CopyContent,
+    Full,
+}
+
+impl Viewer {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+        theme::fonts(&cc.egui_ctx);
+        let theme = Theme::read();
+        theme.apply(&cc.egui_ctx);
+        let (send, receive) = channel();
+        let mut me = Self {
+            theme,
+            icons: theme::has_icons(),
+            path: PathBuf::new(),
+            size: 0,
+            siblings: Vec::new(),
+            loaded: None,
+            view: View::new(),
+            generation: 0,
+            started: Instant::now(),
+            send,
+            receive,
+            ahead: None,
+            list: false,
+            info: false,
+            full: false,
+            show: None,
+            text_size: 14.0,
+            message: None,
+        };
+        let start = path.or_else(dirs::home_dir).unwrap_or_else(|| "/".into());
+        me.open(&cc.egui_ctx, start);
+        me
+    }
+
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.path.parent() != path.parent() || self.siblings.is_empty() {
+            self.siblings = siblings(&path);
+        }
+        self.size = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        ctx.send_viewport_cmd(ViewportCommand::Title(name));
+        self.path = path;
+        self.generation += 1;
+        self.started = Instant::now();
+        self.view = View::new();
+        self.loaded = None;
+        if self.ahead.as_ref().is_some_and(|a| a.0 == self.path) {
+            self.loaded = self.ahead.take().map(|a| a.1);
+            self.look_ahead(ctx);
+            return;
+        }
+        self.ahead = None;
+        self.read(ctx, self.path.clone());
+    }
+
+    fn read(&self, ctx: &egui::Context, path: PathBuf) {
+        let (send, ctx, generation) = (self.send.clone(), ctx.clone(), self.generation);
+        std::thread::spawn(move || {
+            let loaded = doc::load(&path);
+            let _ = send.send((generation, path, loaded));
+            ctx.request_repaint();
+        });
+    }
+
+    fn look_ahead(&mut self, ctx: &egui::Context) {
+        if !matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Picture(_))) {
+            return;
+        }
+        if let Some(next) = self.neighbour(1).filter(|n| picture::handles(&doc::extension(n)))
+            && std::fs::metadata(&next).is_ok_and(|m| m.len() < 40 << 20)
+        {
+            self.read(ctx, next);
+        }
+    }
+
+    fn neighbour(&self, step: isize) -> Option<PathBuf> {
+        let count = self.siblings.len() as isize;
+        let at = self.siblings.iter().position(|p| *p == self.path)? as isize;
+        (count > 1).then(|| self.siblings[(at + step).rem_euclid(count) as usize].clone())
+    }
+
+    fn say(&mut self, words: impl Into<String>) {
+        self.message = Some((words.into(), Instant::now()));
+    }
+
+    fn act(&mut self, ctx: &egui::Context, act: Act) {
+        match act {
+            Act::Open(p) => self.open(ctx, p),
+            Act::Step(n) => {
+                if let Some(p) = self.neighbour(n) {
+                    self.open(ctx, p);
+                }
+            }
+            Act::Zoom(by) => match self.loaded.as_ref().map(|l| &l.doc) {
+                Some(Doc::Picture(_) | Doc::Pages(_) | Doc::Mesh(_)) => {
+                    let now = if self.view.zoom == 0.0 { self.view.width.max(0.01) } else { self.view.zoom };
+                    self.view.zoom = (now * by).clamp(0.02, 40.0);
+                }
+                _ => {
+                    self.text_size = (self.text_size * by).clamp(8.0, 40.0);
+                    self.view.heights.clear();
+                }
+            },
+            Act::Fit => {
+                (self.view.zoom, self.view.pan) = (0.0, Vec2::ZERO);
+                self.text_size = 14.0;
+                self.view.heights.clear();
+            }
+            Act::Turn => self.view.turns = (self.view.turns + 1) % 4,
+            Act::Find => {
+                self.view.find.get_or_insert_default();
+                self.view.focus_find = true;
+            }
+            Act::Default => self.start("xdg-open", self.path.clone()),
+            Act::Folder => {
+                if let Some(folder) = self.path.parent().map(Path::to_path_buf) {
+                    self.start("xdg-open", folder);
+                }
+            }
+            Act::Play => self.start("mpv", self.path.clone()),
+            Act::CopyPath => {
+                ctx.copy_text(self.path.to_string_lossy().into_owned());
+                self.say("Path copied");
+            }
+            Act::CopyContent => self.copy(ctx),
+            Act::Full => {
+                self.full = !self.full;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.full));
+            }
+        }
+    }
+
+    fn start(&mut self, program: &str, path: PathBuf) {
+        // the path is absolute, so it cannot be taken for an option
+        let child = Command::new(program).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        match child {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Err(_) => self.say(format!("{program} is not installed")),
+        }
+    }
+
+    fn copy(&mut self, ctx: &egui::Context) {
+        let words = match self.loaded.as_ref().map(|l| &l.doc) {
+            Some(Doc::Picture(p)) if !p.ink => {
+                ctx.copy_image(p.frames[self.view.frame.min(p.frames.len() - 1)].0.clone());
+                self.say("Picture copied");
+                return;
+            }
+            Some(Doc::Text(t)) => (0..t.lines.len()).map(|i| t.line(i)).collect::<Vec<_>>().join("\n"),
+            Some(Doc::Rich { blocks, .. }) => blocks.iter().map(words_of).collect::<Vec<_>>().join("\n\n"),
+            Some(Doc::Tables(s)) => match (self.view.cell, s.get(self.view.sheet)) {
+                (Some((r, c)), Some(s)) => s.rows.get(r).and_then(|r| r.get(c)).cloned().unwrap_or_default(),
+                (_, Some(s)) => s.rows.iter().map(|r| r.join("\t")).collect::<Vec<_>>().join("\n"),
+                _ => return,
+            },
+            Some(Doc::Listing(l)) => l.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join("\n"),
+            _ => return self.act(ctx, Act::CopyPath),
+        };
+        ctx.copy_text(words);
+        self.say("Copied");
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.view.find = None;
+                self.view.hits.clear();
+            }
+            return;
+        }
+        let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        let none = Modifiers::NONE;
+        let command = Modifiers::COMMAND;
+        if hit(command, Key::F) || hit(none, Key::Slash) {
+            self.act(ctx, Act::Find);
+        }
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
+            self.act(ctx, Act::CopyPath);
+        }
+        // selected words are copied by egui itself; this is for the whole file
+        if hit(command, Key::K) {
+            self.act(ctx, Act::CopyContent);
+        }
+        if hit(command, Key::W) || hit(command, Key::Q) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if hit(none, Key::Escape) {
+            if self.view.find.is_some() {
+                self.view.find = None;
+                self.view.hits.clear();
+            } else if self.full {
+                self.act(ctx, Act::Full);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+        if hit(none, Key::Space) || hit(none, Key::Q) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            if hit(none, key) {
+                self.act(ctx, Act::Step(step));
+            }
+        }
+        for key in [Key::Plus, Key::Equals] {
+            if hit(none, key) || hit(command, key) {
+                self.act(ctx, Act::Zoom(1.25));
+            }
+        }
+        if hit(none, Key::Minus) || hit(command, Key::Minus) {
+            self.act(ctx, Act::Zoom(0.8));
+        }
+        if hit(none, Key::Num0) || hit(command, Key::Num0) {
+            self.act(ctx, Act::Fit);
+        }
+        if hit(none, Key::Num1) {
+            self.view.zoom = 1.0;
+        }
+        if hit(none, Key::R) {
+            self.act(ctx, Act::Turn);
+        }
+        if hit(none, Key::F) || hit(none, Key::F11) {
+            self.act(ctx, Act::Full);
+        }
+        if hit(none, Key::I) {
+            self.info = !self.info;
+        }
+        if hit(none, Key::B) {
+            self.list = !self.list;
+        }
+        if hit(none, Key::S) {
+            self.show = if self.show.is_some() { None } else { Some(Instant::now()) };
+        }
+        if hit(none, Key::U) {
+            self.view.source = !self.view.source;
+        }
+        if hit(none, Key::P) {
+            if matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(_))) {
+                self.act(ctx, Act::Play);
+            } else {
+                self.view.paused = !self.view.paused;
+            }
+        }
+        if hit(none, Key::Enter) {
+            let media = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(_)));
+            self.act(ctx, if media { Act::Play } else { Act::Default });
+        }
+    }
+
+    fn search(&mut self) {
+        let Some(query) = self.view.find.as_ref().map(|q| q.to_lowercase()) else { return };
+        self.view.hits.clear();
+        self.view.hit = 0;
+        if query.is_empty() {
+            return;
+        }
+        let Some(loaded) = &self.loaded else { return };
+        let has = |s: &str| s.to_lowercase().contains(&query);
+        let in_text = |t: &Text| (0..t.lines.len()).filter(|i| has(&t.line(*i))).collect::<Vec<_>>();
+        self.view.hits = match &loaded.doc {
+            Doc::Text(t) => in_text(t),
+            Doc::Rich { source: Some(t), .. } if self.view.source => in_text(t),
+            Doc::Rich { blocks, .. } => (0..blocks.len()).filter(|i| has(&words_of(&blocks[*i]))).collect(),
+            Doc::Tables(s) => match s.get(self.view.sheet) {
+                Some(s) => (0..s.rows.len()).filter(|i| s.rows[*i].iter().any(|c| has(c))).collect(),
+                None => Vec::new(),
+            },
+            Doc::Listing(l) => (0..l.len()).filter(|i| has(&l[*i].name)).collect(),
+            _ => Vec::new(),
+        };
+        self.view.go = self.view.hits.first().copied();
+    }
+
+    fn button(&self, ui: &mut Ui, icon: &str, word: &str, tip: &str, on: bool) -> bool {
+        let text = if self.icons { RichText::new(icon).font(theme::icon(19.0)) } else { RichText::new(word) };
+        let text = text.color(if on { self.theme.accent } else { self.theme.dim });
+        let fill = if on { self.theme.accent.gamma_multiply(0.16) } else { Color32::TRANSPARENT };
+        ui.add(egui::Button::new(text).fill(fill).min_size(vec2(32.0, 30.0))).on_hover_text(tip).clicked()
+    }
+
+    fn top(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::symmetric(10, 7));
+        egui::TopBottomPanel::top("top").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if self.button(ui, ico::LIST, "Files", "Files in this folder  (B)", self.list) {
+                    self.list = !self.list;
+                }
+                if self.siblings.len() > 1 {
+                    if self.button(ui, ico::PREV, "<", "Previous file  (←)", false) {
+                        acts.push(Act::Step(-1));
+                    }
+                    if self.button(ui, ico::NEXT, ">", "Next file  (→)", false) {
+                        acts.push(Act::Step(1));
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.tools(ui, acts);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        let name = self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned();
+                        let mut job = LayoutJob::default();
+                        job.append(&name, 0.0, TextFormat::simple(FontId::new(15.0, theme::strong()), self.theme.ink));
+                        if let Some(at) = self.siblings.iter().position(|p| *p == self.path).filter(|_| self.siblings.len() > 1) {
+                            let count = format!("{} of {}", at + 1, self.siblings.len());
+                            job.append(&count, 12.0, TextFormat::simple(FontId::proportional(12.5), self.theme.dim));
+                        }
+                        ui.add(Label::new(job).truncate().selectable(false)).on_hover_text(self.path.to_string_lossy());
+                    });
+                });
+            });
+        });
+    }
+
+    fn tools(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        if self.button(ui, ico::FULL, "Full", "Full screen  (F)", self.full) {
+            acts.push(Act::Full);
+        }
+        if self.button(ui, ico::INFO, "Info", "Details  (I)", self.info) {
+            self.info = !self.info;
+        }
+        if self.button(ui, ico::OPEN, "Open", "Open in its default app  (Enter)", false) {
+            acts.push(Act::Default);
+        }
+        if self.button(ui, ico::COPY, "Copy", "Copy all of it  (Ctrl+K)", false) {
+            acts.push(Act::CopyContent);
+        }
+        let Some(loaded) = &self.loaded else { return };
+        let (zoomable, find, picture, moving, source) = match &loaded.doc {
+            Doc::Picture(p) => (true, false, true, p.frames.len() > 1, false),
+            Doc::Pages(_) | Doc::Mesh(_) => (true, false, false, false, false),
+            Doc::Text(_) => (true, true, false, false, false),
+            Doc::Rich { source, .. } => (true, true, false, false, source.is_some()),
+            Doc::Tables(_) | Doc::Listing(_) => (true, true, false, false, false),
+            Doc::Bytes(_) => (true, false, false, false, false),
+            Doc::Media(_) => (false, false, false, false, false),
+        };
+        if picture {
+            if self.button(ui, ico::SHOW, "Show", "Slideshow  (S)", self.show.is_some()) {
+                self.show = if self.show.is_some() { None } else { Some(Instant::now()) };
+            }
+            if self.button(ui, ico::TURN, "Turn", "Rotate  (R)", false) {
+                acts.push(Act::Turn);
+            }
+        }
+        if moving {
+            let icon = if self.view.paused { ico::PLAY } else { ico::PAUSE };
+            if self.button(ui, icon, "Pause", "Play or pause  (P)", false) {
+                self.view.paused = !self.view.paused;
+            }
+        }
+        if source && self.button(ui, ico::CODE, "Source", "Show the source  (U)", self.view.source) {
+            self.view.source = !self.view.source;
+            self.search();
+        }
+        if zoomable {
+            if self.button(ui, ico::FIT, "Fit", "Reset the size  (0)", false) {
+                acts.push(Act::Fit);
+            }
+            if self.button(ui, ico::IN, "+", "Larger  (+)", false) {
+                acts.push(Act::Zoom(1.25));
+            }
+            if self.button(ui, ico::OUT, "-", "Smaller  (-)", false) {
+                acts.push(Act::Zoom(0.8));
+            }
+        }
+        if find && self.button(ui, ico::FIND, "Find", "Find  (Ctrl+F)", self.view.find.is_some()) {
+            acts.push(Act::Find);
+        }
+    }
+
+    fn find_bar(&mut self, ctx: &egui::Context) {
+        if self.view.find.is_none() {
+            return;
+        }
+        let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::symmetric(14, 6));
+        egui::TopBottomPanel::top("find").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mut query = self.view.find.clone().unwrap_or_default();
+                let edit = egui::TextEdit::singleline(&mut query).hint_text("Find in this file").desired_width(280.0).margin(vec2(10.0, 6.0));
+                let edit = ui.add(edit.background_color(self.theme.raised));
+                if std::mem::take(&mut self.view.focus_find) {
+                    edit.request_focus();
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if edit.changed() {
+                    self.view.find = Some(query);
+                    self.search();
+                }
+                let count = self.view.hits.len();
+                let back = ui.input(|i| i.modifiers.shift);
+                let mut step = 0isize;
+                if count > 1 {
+                    if self.button(ui, ico::PREV, "<", "Previous match  (Shift+Enter)", false) {
+                        step = -1;
+                    }
+                    if self.button(ui, ico::NEXT, ">", "Next match  (Enter)", false) {
+                        step = 1;
+                    }
+                }
+                if enter {
+                    step = if back { -1 } else { 1 };
+                    edit.request_focus();
+                }
+                if step != 0 && count > 0 {
+                    self.view.hit = (self.view.hit as isize + step).rem_euclid(count as isize) as usize;
+                    self.view.go = Some(self.view.hits[self.view.hit]);
+                }
+                let said = match (count, self.view.find.as_deref()) {
+                    (_, Some("") | None) => String::new(),
+                    (0, _) => "No matches".into(),
+                    (n, _) => format!("{} of {n}", self.view.hit + 1),
+                };
+                ui.label(RichText::new(said).color(self.theme.dim));
+            });
+        });
+    }
+
+    fn side_list(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin { left: 8, right: 4, top: 4, bottom: 8 });
+        egui::SidePanel::left("files").frame(frame).default_width(250.0).show_separator_line(false).show(ctx, |ui| {
+            let row = 30.0;
+            ScrollArea::vertical().auto_shrink(false).show_rows(ui, row, self.siblings.len(), |ui, range| {
+                for i in range {
+                    let path = &self.siblings[i];
+                    let on = *path == self.path;
+                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, row), Sense::click());
+                    let fill = match (on, response.hovered()) {
+                        (true, _) => self.theme.accent.gamma_multiply(0.18),
+                        (_, true) => self.theme.hover,
+                        _ => Color32::TRANSPARENT,
+                    };
+                    ui.painter().rect_filled(rect, self.round(), fill);
+                    let ink = if on { self.theme.accent } else { self.theme.ink };
+                    let mut x = rect.left() + 10.0;
+                    if self.icons {
+                        let at = pos2(x, rect.center().y);
+                        ui.painter().text(at, Align2::LEFT_CENTER, icon_for(path), theme::icon(17.0), if on { ink } else { self.theme.dim });
+                        x += 26.0;
+                    }
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    clipped(ui, Rect::from_min_max(pos2(x, rect.top()), rect.max), &name, FontId::proportional(13.5), ink);
+                    if response.on_hover_text(name).clicked() {
+                        acts.push(Act::Open(path.clone()));
+                    }
+                }
+            });
+        });
+    }
+
+    fn details(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::same(16));
+        egui::SidePanel::right("info").frame(frame).default_width(270.0).show_separator_line(false).show(ctx, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.label(RichText::new("Details").font(FontId::new(17.0, theme::strong())));
+                ui.add_space(8.0);
+                let mut facts: Vec<(String, String)> = Vec::new();
+                facts.push(("Name".into(), self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+                if let Some(folder) = self.path.parent() {
+                    facts.push(("Folder".into(), folder.to_string_lossy().into_owned()));
+                }
+                if let Ok(meta) = std::fs::metadata(&self.path) {
+                    if meta.is_file() {
+                        facts.push(("File size".into(), human(meta.len())));
+                    }
+                    if let Some(ago) = meta.modified().ok().and_then(|t| t.elapsed().ok()) {
+                        facts.push(("Changed".into(), since(ago)));
+                    }
+                }
+                facts.extend(self.loaded.iter().flat_map(|l| l.facts.clone()));
+                for (name, value) in facts {
+                    ui.label(RichText::new(name).size(12.0).color(self.theme.dim));
+                    ui.add(Label::new(value).wrap());
+                    ui.add_space(5.0);
+                }
+                ui.add_space(8.0);
+                if ui.button("Copy path").clicked() {
+                    acts.push(Act::CopyPath);
+                }
+                if ui.button("Show in its folder").clicked() {
+                    acts.push(Act::Folder);
+                }
+            });
+        });
+    }
+
+    fn round(&self) -> CornerRadius {
+        CornerRadius::same(self.theme.round)
+    }
+
+    fn bottom(&mut self, ctx: &egui::Context) {
+        let mut words = Vec::new();
+        if let Some(loaded) = &self.loaded {
+            match &loaded.doc {
+                Doc::Pages(p) => words.push(format!("Page {} of {}", self.view.page + 1, p.sizes.len())),
+                Doc::Tables(s) => {
+                    let cell = self.view.cell.and_then(|(r, c)| s.get(self.view.sheet)?.rows.get(r)?.get(c));
+                    words.extend(cell.map(|c| c.replace('\n', " ")));
+                }
+                _ => words.extend(loaded.facts.iter().take(3).map(|(k, v)| format!("{k}: {v}"))),
+            }
+            if matches!(loaded.doc, Doc::Picture(_) | Doc::Pages(_)) {
+                let zoom = if self.view.zoom == 0.0 { self.view.width } else { self.view.zoom };
+                words.push(format!("{:.0}%", zoom * 100.0));
+            }
+        }
+        if self.path.is_file() {
+            words.push(human(self.size));
+        }
+        let note = self.loaded.as_ref().and_then(|l| l.note.clone());
+        let message = self.message.as_ref().filter(|m| m.1.elapsed() < Duration::from_secs(3)).map(|m| m.0.clone());
+        let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::symmetric(14, 5));
+        egui::TopBottomPanel::bottom("bottom").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let small = |s: String, c| Label::new(RichText::new(s).size(12.0).color(c)).truncate();
+                ui.add(small(words.join("   ·   "), self.theme.dim));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| match message {
+                    Some(m) => {
+                        ui.add(small(m, self.theme.accent));
+                        ctx.request_repaint_after(Duration::from_secs(3));
+                    }
+                    None => {
+                        ui.add(small(note.unwrap_or_default(), self.theme.dim));
+                    }
+                });
+            });
+        });
+    }
+
+    fn content(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let Some(loaded) = self.loaded.take() else {
+            // no flash of a spinner for what loads at once
+            if self.started.elapsed() > Duration::from_millis(200) {
+                ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().size(28.0).color(self.theme.accent)));
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        };
+        match &loaded.doc {
+            Doc::Picture(p) => self.picture(ui, p),
+            Doc::Pages(p) => self.pages(ui, p),
+            Doc::Text(t) => self.text(ui, t),
+            Doc::Rich { source: Some(t), .. } if self.view.source => self.text(ui, t),
+            Doc::Rich { blocks, .. } => self.rich(ui, blocks),
+            Doc::Tables(s) => self.tables(ui, s),
+            Doc::Listing(l) => self.listing(ui, l, acts),
+            Doc::Media(m) => self.media(ui, m, &loaded.facts, acts),
+            Doc::Mesh(m) => self.mesh(ui, m),
+            Doc::Bytes(b) => self.bytes(ui, b),
+        }
+        self.loaded = Some(loaded);
+    }
+
+    /// A wheel that zooms around the pointer, a drag that moves.
+    fn hold(&mut self, ui: &Ui, response: &egui::Response, middle: Pos2, now: f32) {
+        self.view.pan += response.drag_delta();
+        if let Some(at) = response.hover_pos() {
+            let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let by = (wheel * 0.004).exp() * pinch;
+            if by != 1.0 {
+                let zoom = (now * by).clamp(0.02, 40.0);
+                let from = at - middle - self.view.pan;
+                self.view.pan += from * (1.0 - zoom / now);
+                self.view.zoom = zoom;
+            }
+        }
+        if response.double_clicked() {
+            self.view.zoom = if self.view.zoom == 0.0 { 1.0 } else { 0.0 };
+            self.view.pan = Vec2::ZERO;
+        }
+    }
+
+    fn picture(&mut self, ui: &mut Ui, p: &picture::Picture) {
+        let count = p.frames.len();
+        if count > 1 && !self.view.paused {
+            let wait = p.frames[self.view.frame].1;
+            let past = self.view.since.elapsed();
+            if past >= wait {
+                self.view.frame = (self.view.frame + 1) % count;
+                self.view.since = Instant::now();
+            }
+            ui.ctx().request_repaint_after(wait.saturating_sub(past));
+        }
+        let frame = self.view.frame;
+        let image = &p.frames[frame].0;
+        // one texture at a time for an animation: the frames are already in memory
+        let texture = match self.view.scales.get(&0) {
+            Some(shown) if *shown == frame as f32 => self.view.textures[&0].clone(),
+            _ => {
+                let t = ui.ctx().load_texture("picture", image.clone(), TextureOptions { mipmap_mode: None, ..TextureOptions::LINEAR });
+                self.view.scales.insert(0, frame as f32);
+                self.view.textures.insert(0, t.clone());
+                t
+            }
+        };
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let points = ui.ctx().pixels_per_point();
+        let mut size = texture.size_vec2() / points;
+        if self.view.turns % 2 == 1 {
+            size = vec2(size.y, size.x);
+        }
+        let room = rect.size() - vec2(24.0, 24.0);
+        let fit = (room.x / size.x).min(room.y / size.y).min(if p.ink { 1.5 } else { 1.0 }).max(0.001);
+        self.view.width = fit;
+        let zoom = if self.view.zoom == 0.0 { fit } else { self.view.zoom };
+        self.hold(ui, &response, rect.center(), zoom);
+        let place = Rect::from_center_size(rect.center() + self.view.pan, size * zoom);
+        let tint = if p.ink { self.theme.ink } else { Color32::WHITE };
+        let uv = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
+        let corners = [place.left_top(), place.right_top(), place.right_bottom(), place.left_bottom()];
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        for (i, corner) in corners.iter().enumerate() {
+            let from = (i + 4 - self.view.turns as usize) % 4;
+            mesh.vertices.push(egui::epaint::Vertex { pos: *corner, uv: uv[from], color: tint });
+        }
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        ui.painter_at(rect).add(mesh);
+    }
+
+    fn pages(&mut self, ui: &mut Ui, p: &crate::pages::Pages) {
+        for (page, scale, image) in p.ready.try_iter() {
+            self.view.asked.remove(&page);
+            self.view.scales.insert(page, scale);
+            if let Some(image) = image {
+                self.view.textures.insert(page, ui.ctx().load_texture(format!("page{page}"), image, TextureOptions::LINEAR));
+            }
+        }
+        const GAP: f32 = 14.0;
+        let widest = p.sizes.iter().map(|s| s[0]).fold(1.0, f32::max);
+        let fit = ((ui.available_width() - 40.0) / widest).clamp(0.05, 1.6);
+        self.view.width = fit;
+        let zoom = if self.view.zoom == 0.0 { fit } else { self.view.zoom };
+        let pinch = ui.input(|i| i.zoom_delta());
+        if pinch != 1.0 {
+            self.view.zoom = (zoom * pinch).clamp(0.05, 8.0);
+        }
+        let mut tops = Vec::with_capacity(p.sizes.len());
+        let mut y = GAP;
+        for s in &p.sizes {
+            tops.push(y);
+            y += s[1] * zoom + GAP;
+        }
+        let whole = vec2(widest * zoom, y);
+        let want = zoom * ui.ctx().pixels_per_point();
+        let mut keep = HashSet::new();
+        ScrollArea::both().auto_shrink(false).show_viewport(ui, |ui, seen| {
+            scroll_keys(ui);
+            let space = vec2(whole.x.max(ui.available_width()), whole.y);
+            let (all, _) = ui.allocate_exact_size(space, Sense::hover());
+            let first = tops.partition_point(|t| *t < seen.top()).saturating_sub(1);
+            self.view.page = tops.partition_point(|t| *t < seen.center().y).saturating_sub(1);
+            for (i, top) in tops.iter().enumerate().skip(first) {
+                if *top > seen.bottom() {
+                    break;
+                }
+                let size = vec2(p.sizes[i][0], p.sizes[i][1]) * zoom;
+                let place = Rect::from_min_size(all.min + vec2((space.x - size.x) / 2.0, *top), size);
+                ui.painter().rect_filled(place, 0.0, Color32::WHITE);
+                if let Some(t) = self.view.textures.get(&i) {
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(t.id(), place, uv, Color32::WHITE);
+                }
+                keep.insert(i);
+            }
+            keep.insert(first.saturating_sub(1));
+            keep.extend(keep.iter().max().map(|l| (l + 1).min(tops.len() - 1)));
+        });
+        for i in &keep {
+            let drawn = self.view.scales.get(i).is_some_and(|s| (s / want - 1.0).abs() < 0.05);
+            if !drawn && !self.view.asked.contains_key(i) {
+                self.view.asked.insert(*i, want);
+                p.request(*i, want, ui.ctx());
+            }
+        }
+        // far pages give their memory back
+        let near = |i: &usize| keep.iter().any(|k| k.abs_diff(*i) < 6);
+        self.view.textures.retain(|i, _| near(i));
+        self.view.scales.retain(|i, _| near(i));
+    }
+
+    fn line(&self, t: &Text, i: usize, numbers: usize) -> LayoutJob {
+        let font = FontId::monospace(self.text_size);
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        if numbers > 0 {
+            let number = format!("{:>numbers$}   ", i + 1);
+            job.append(&number, 0.0, TextFormat::simple(font.clone(), self.theme.dim.gamma_multiply(0.6)));
+        }
+        for (colour, words) in &t.lines[i] {
+            let c = colour.map_or(self.theme.ink, |(dark, light)| {
+                let [r, g, b] = if self.theme.dark { dark } else { light };
+                Color32::from_rgb(r, g, b)
+            });
+            job.append(words, 0.0, TextFormat::simple(font.clone(), c));
+        }
+        job
+    }
+
+    fn text(&mut self, ui: &mut Ui, t: &Text) {
+        let row = ui.fonts(|f| f.row_height(&FontId::monospace(self.text_size))) + 3.0;
+        let numbers = t.lines.len().to_string().len();
+        let mut area = ScrollArea::both().auto_shrink(false);
+        if let Some(go) = self.view.go.take() {
+            area = area.vertical_scroll_offset((go as f32 * row - ui.available_height() / 3.0).max(0.0));
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let wide = ui.fonts(|f| f.glyph_width(&FontId::monospace(self.text_size), 'm')) * (t.widest + numbers + 5) as f32;
+        area.show_rows(ui, row, t.lines.len(), |ui, range| {
+            scroll_keys(ui);
+            ui.set_min_width(wide);
+            for i in range {
+                let (rect, _) = ui.allocate_exact_size(vec2(wide.max(ui.available_width()), row), Sense::hover());
+                self.mark(ui, rect, i);
+                ui.put(rect, |ui: &mut Ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        ui.add(Label::new(self.line(t, i, numbers)).extend())
+                    })
+                    .inner
+                });
+            }
+        });
+    }
+
+    /// The bar behind a line the search found.
+    fn mark(&self, ui: &Ui, rect: Rect, i: usize) {
+        if self.view.hits.binary_search(&i).is_ok() {
+            let now = self.view.hits.get(self.view.hit) == Some(&i);
+            ui.painter().rect_filled(rect, 0.0, self.theme.accent.gamma_multiply(if now { 0.3 } else { 0.12 }));
+        }
+    }
+
+    fn rich(&mut self, ui: &mut Ui, blocks: &[Block]) {
+        let width = (ui.available_width() - 56.0).min(self.text_size * 56.0);
+        if self.view.heights.len() != blocks.len() || self.view.width != width {
+            // a guess until a block is drawn: only what is on screen is laid out
+            let line = self.text_size * 1.6;
+            let guess = |b: &Block| match b {
+                Block::Image(i) => i.size[1] as f32,
+                Block::Code(t) => t.lines.len() as f32 * line,
+                Block::Table(t) => t.len() as f32 * line * 1.4,
+                other => (words_of(other).len() as f32 * self.text_size * 0.5 / width).ceil() * line,
+            };
+            self.view.heights = blocks.iter().map(guess).collect();
+            self.view.width = width;
+        }
+        let gap = 10.0;
+        let mut area = ScrollArea::vertical().auto_shrink(false);
+        if let Some(go) = self.view.go.take() {
+            area = area.vertical_scroll_offset((self.view.heights[..go].iter().map(|h| h + gap).sum::<f32>() - 60.0).max(0.0));
+        }
+        area.show(ui, |ui| {
+            scroll_keys(ui);
+            let seen = ui.clip_rect().expand(300.0);
+            let left = ((ui.available_width() - width) / 2.0).max(0.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(22.0);
+            for (i, block) in blocks.iter().enumerate() {
+                let top = ui.cursor().top();
+                let height = self.view.heights[i];
+                if top + height < seen.top() || top > seen.bottom() {
+                    ui.add_space(height + gap);
+                    continue;
+                }
+                let room = Rect::from_min_size(pos2(ui.max_rect().left() + left, top), vec2(width, height));
+                self.mark(ui, room.expand(4.0), i);
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(room.min, vec2(width, f32::INFINITY))).id_salt(i));
+                self.block(&mut inner, block, i, width);
+                let drawn = inner.min_rect().height();
+                self.view.heights[i] = drawn;
+                ui.add_space(drawn + gap);
+            }
+            ui.add_space(40.0);
+        });
+    }
+
+    fn spans(&self, spans: &Spans, size: f32, colour: Color32, bold: bool, width: f32) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = width;
+        for (words, s) in spans {
+            let family = match (s.code, s.bold || bold) {
+                (true, _) => egui::FontFamily::Monospace,
+                (_, true) => theme::strong(),
+                _ => egui::FontFamily::Proportional,
+            };
+            let ink = if s.link { self.theme.accent } else { colour };
+            job.append(words, 0.0, TextFormat {
+                font_id: FontId::new(if s.code { size * 0.92 } else { size }, family),
+                color: ink,
+                italics: s.italic,
+                background: if s.code { self.theme.raised } else { Color32::TRANSPARENT },
+                strikethrough: if s.strike { Stroke::new(1.0_f32, ink) } else { Stroke::NONE },
+                underline: if s.link { Stroke::new(1.0_f32, ink.gamma_multiply(0.5)) } else { Stroke::NONE },
+                line_height: Some(size * 1.55),
+                ..Default::default()
+            });
+        }
+        job
+    }
+
+    fn block(&mut self, ui: &mut Ui, block: &Block, i: usize, width: f32) {
+        let size = self.text_size + 1.0;
+        let ink = self.theme.ink;
+        match block {
+            Block::Heading(level, s) => {
+                let by = [1.9, 1.5, 1.25, 1.1, 1.0, 1.0][(*level as usize).clamp(1, 6) - 1];
+                ui.add_space(size * 0.7);
+                ui.add(Label::new(self.spans(s, size * by, ink, true, width)));
+            }
+            Block::Para(s) => {
+                ui.add(Label::new(self.spans(s, size, ink, false, width)));
+            }
+            Block::Item { depth, mark, spans } => {
+                let indent = 22.0 * (*depth as f32 + 1.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let (rect, _) = ui.allocate_exact_size(vec2(indent, size * 1.55), Sense::hover());
+                    let at = pos2(rect.right() - 8.0, rect.center().y);
+                    ui.painter().text(at, Align2::RIGHT_CENTER, mark, FontId::proportional(size), self.theme.accent);
+                    ui.add(Label::new(self.spans(spans, size, ink, false, width - indent)));
+                });
+            }
+            Block::Quote(s) => {
+                let top = ui.cursor().min;
+                ui.horizontal_top(|ui| {
+                    ui.add_space(16.0);
+                    ui.add(Label::new(self.spans(s, size, self.theme.dim, false, width - 24.0)));
+                });
+                let bar = Rect::from_min_max(top, pos2(top.x + 3.0, ui.min_rect().bottom()));
+                ui.painter().rect_filled(bar, 2.0, self.theme.accent);
+            }
+            Block::Code(t) => {
+                Frame::new().fill(self.theme.surface).corner_radius(self.round()).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_min_width(width - 24.0);
+                    ScrollArea::horizontal().id_salt(i).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            for l in 0..t.lines.len().min(400) {
+                                ui.add(Label::new(self.line(t, l, 0)).extend());
+                            }
+                        });
+                    });
+                });
+            }
+            Block::Table(rows) => self.small_table(ui, rows, i, width, size),
+            Block::Image(image) => {
+                if !self.view.textures.contains_key(&i) {
+                    let t = ui.ctx().load_texture(format!("block{i}"), image.clone(), TextureOptions::LINEAR);
+                    self.view.textures.insert(i, t);
+                }
+                let own = vec2(image.size[0] as f32, image.size[1] as f32);
+                let by = (width / own.x).min(1.0);
+                ui.image((self.view.textures[&i].id(), own * by));
+            }
+            Block::Rule => {
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 21.0), Sense::hover());
+                ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, self.theme.line));
+            }
+        }
+    }
+
+    fn small_table(&self, ui: &mut Ui, rows: &[Vec<String>], i: usize, width: f32, size: f32) {
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, 40);
+        let need = |c: usize| rows.iter().filter_map(|r| r.get(c)).map(|s| s.chars().count().clamp(4, 60)).max().unwrap_or(4);
+        let total: usize = (0..columns).map(need).sum();
+        ScrollArea::horizontal().id_salt(("table", i)).show(ui, |ui| {
+            egui::Grid::new(("grid", i)).spacing(vec2(18.0, 8.0)).striped(true).show(ui, |ui| {
+                for (r, row) in rows.iter().enumerate().take(500) {
+                    for c in 0..columns {
+                        let room = ((width - 18.0 * columns as f32) * need(c) as f32 / total as f32).max(60.0);
+                        let words = vec![(row.get(c).cloned().unwrap_or_default(), Default::default())];
+                        let job = self.spans(&words, size * 0.94, self.theme.ink, r == 0, room);
+                        ui.add(Label::new(job));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn tables(&mut self, ui: &mut Ui, sheets: &[crate::table::Sheet]) {
+        if sheets.len() > 1 {
+            ScrollArea::horizontal().id_salt("sheets").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    for (i, s) in sheets.iter().enumerate() {
+                        let on = i == self.view.sheet;
+                        let words = RichText::new(&s.name).color(if on { self.theme.on_accent } else { self.theme.ink });
+                        let fill = if on { self.theme.accent } else { self.theme.raised };
+                        if ui.add(egui::Button::new(words).fill(fill)).clicked() {
+                            (self.view.sheet, self.view.cell) = (i, None);
+                            self.view.hits.clear();
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
+        let Some(sheet) = sheets.get(self.view.sheet) else {
+            ui.centered_and_justified(|ui| ui.label("There is nothing in this file"));
+            return;
+        };
+        let font = FontId::proportional(self.text_size);
+        let columns = sheet.rows.iter().take(1000).map(Vec::len).max().unwrap_or(0);
+        let unit = self.text_size * 0.64;
+        let widths: Vec<f32> = (0..columns)
+            .map(|c| {
+                let longest = sheet.rows.iter().take(200).filter_map(|r| r.get(c)).map(|s| s.chars().count()).max();
+                longest.unwrap_or(0).clamp(5, 42) as f32 * unit + 22.0
+            })
+            .collect();
+        let row = self.text_size * 1.9;
+        let gutter = sheet.rows.len().to_string().len() as f32 * unit + 22.0;
+        let whole = gutter + widths.iter().sum::<f32>();
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let mut area = ScrollArea::both().id_salt(self.view.sheet).auto_shrink(false);
+        if let Some(go) = self.view.go.take() {
+            area = area.vertical_scroll_offset((go as f32 * row - ui.available_height() / 3.0).max(0.0));
+        }
+        let mut picked = None;
+        area.show_rows(ui, row, sheet.rows.len(), |ui, range| {
+            scroll_keys(ui);
+            ui.set_min_width(whole);
+            let seen = ui.clip_rect();
+            let head = |ui: &Ui, rect: Rect, r: usize, strong: bool| {
+                let number = if sheet.head { r } else { r + 1 };
+                let at = pos2(rect.left() + gutter - 10.0, rect.center().y);
+                if number > 0 {
+                    ui.painter().text(at, Align2::RIGHT_CENTER, number, FontId::proportional(self.text_size * 0.85), self.theme.dim);
+                }
+                let mut x = rect.left() + gutter;
+                for (c, w) in widths.iter().enumerate() {
+                    let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(*w, row));
+                    x += w;
+                    if cell.right() < seen.left() || cell.left() > seen.right() {
+                        continue;
+                    }
+                    if self.view.cell == Some((r, c)) {
+                        ui.painter().rect_stroke(cell, 0.0, Stroke::new(1.5_f32, self.theme.accent), egui::StrokeKind::Inside);
+                    }
+                    let words = sheet.rows[r].get(c).map_or("", |s| s.lines().next().unwrap_or(""));
+                    let font = if strong { FontId::new(self.text_size, theme::strong()) } else { font.clone() };
+                    clipped(ui, cell.shrink2(vec2(10.0, 0.0)), words, font, self.theme.ink);
+                }
+            };
+            let first = range.start;
+            for r in range {
+                let (rect, response) = ui.allocate_exact_size(vec2(whole.max(ui.available_width()), row), Sense::click());
+                if r % 2 == 1 {
+                    ui.painter().rect_filled(rect, 0.0, self.theme.surface);
+                }
+                self.mark(ui, rect, r);
+                head(ui, rect, r, sheet.head && r == 0);
+                if let Some(at) = response.clicked().then(|| response.interact_pointer_pos()).flatten() {
+                    let mut x = rect.left() + gutter;
+                    let column = widths.iter().position(|w| {
+                        x += w;
+                        at.x < x
+                    });
+                    picked = Some(column.map(|c| (r, c)));
+                }
+            }
+            // the column names stay while the rows move
+            if sheet.head && first > 0 {
+                let left = ui.min_rect().left();
+                let rect = Rect::from_min_size(pos2(left, seen.top()), vec2(whole.max(seen.width()), row));
+                ui.painter().rect_filled(rect, 0.0, self.theme.raised);
+                head(ui, rect, 0, true);
+            }
+        });
+        if let Some(cell) = picked {
+            self.view.cell = cell;
+        }
+    }
+
+    fn listing(&mut self, ui: &mut Ui, entries: &[crate::archive::Entry], acts: &mut Vec<Act>) {
+        let here = self.path.is_dir();
+        if entries.is_empty() {
+            ui.centered_and_justified(|ui| ui.label(RichText::new("This folder is empty").color(self.theme.dim)));
+            return;
+        }
+        let mut seen = Vec::new();
+        let mut under: Option<&str> = None;
+        for (i, e) in entries.iter().enumerate() {
+            if let Some(closed) = under {
+                if e.name.strip_prefix(closed).is_some_and(|r| r.starts_with('/')) {
+                    continue;
+                }
+                under = None;
+            }
+            if self.view.closed.contains(&i) {
+                under = Some(&e.name);
+            }
+            seen.push(i);
+        }
+        let row = self.text_size * 2.1;
+        let mut area = ScrollArea::vertical().auto_shrink(false);
+        if let Some(at) = self.view.go.take().and_then(|go| seen.iter().position(|i| *i == go)) {
+            area = area.vertical_scroll_offset((at as f32 * row - ui.available_height() / 3.0).max(0.0));
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        area.show_rows(ui, row, seen.len(), |ui, range| {
+            scroll_keys(ui);
+            for i in &seen[range] {
+                let e = &entries[*i];
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), row), Sense::click());
+                if response.hovered() && (here || e.folder) {
+                    ui.painter().rect_filled(rect.shrink2(vec2(6.0, 0.0)), self.round(), self.theme.hover);
+                }
+                self.mark(ui, rect, *i);
+                let mut x = rect.left() + 18.0 + e.name.matches('/').count() as f32 * 20.0;
+                let colour = if e.folder { self.theme.accent } else { self.theme.dim };
+                if self.icons {
+                    if e.folder && !here {
+                        let arrow = if self.view.closed.contains(i) { ico::NEXT } else { ico::DOWN };
+                        ui.painter().text(pos2(x - 16.0, rect.center().y), Align2::LEFT_CENTER, arrow, theme::icon(15.0), self.theme.dim);
+                    }
+                    let icon = if e.folder { ico::FOLDER } else { icon_for(Path::new(&e.name)) };
+                    ui.painter().text(pos2(x + 2.0, rect.center().y), Align2::LEFT_CENTER, icon, theme::icon(18.0), colour);
+                    x += 30.0;
+                }
+                let font = FontId::proportional(self.text_size);
+                let end = rect.right() - 110.0;
+                let name = e.name.rsplit('/').next().unwrap_or(&e.name);
+                clipped(ui, Rect::from_min_max(pos2(x, rect.top()), pos2(end, rect.bottom())), name, font.clone(), self.theme.ink);
+                if let Some(size) = e.size.filter(|_| !e.folder) {
+                    ui.painter().text(pos2(rect.right() - 18.0, rect.center().y), Align2::RIGHT_CENTER, human(size), font, self.theme.dim);
+                }
+                if response.clicked() {
+                    if here {
+                        acts.push(Act::Open(self.path.join(&e.name)));
+                    } else if e.folder && !self.view.closed.remove(i) {
+                        self.view.closed.insert(*i);
+                    }
+                }
+            }
+        });
+    }
+
+    fn media(&mut self, ui: &mut Ui, m: &media::Media, facts: &[(String, String)], acts: &mut Vec<Act>) {
+        let all = ui.available_rect_before_wrap();
+        let foot = 24.0 * facts.len().min(6) as f32 + 90.0;
+        let room = Rect::from_min_max(all.min + vec2(24.0, 24.0), pos2(all.right() - 24.0, (all.bottom() - foot).max(all.top() + 120.0)));
+        let mut place = Rect::from_center_size(room.center(), vec2(160.0, 160.0));
+        if let Some(poster) = &m.poster {
+            let t = self.view.textures.entry(0).or_insert_with(|| ui.ctx().load_texture("poster", poster.clone(), TextureOptions::LINEAR));
+            let own = t.size_vec2();
+            place = Rect::from_center_size(room.center(), own * (room.width() / own.x).min(room.height() / own.y).min(1.5));
+            let tint = if m.wave { self.theme.accent } else { Color32::WHITE };
+            ui.painter().image(t.id(), place, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+        }
+        let response = ui.interact(place, ui.id().with("play"), Sense::click()).on_hover_text("Play in mpv  (P)");
+        let centre = place.center();
+        let size = if response.hovered() { 40.0 } else { 36.0 };
+        ui.painter().circle_filled(centre, size, self.theme.accent);
+        let s = size * 0.42;
+        let triangle = vec![centre + vec2(-s * 0.7, -s), centre + vec2(s * 1.1, 0.0), centre + vec2(-s * 0.7, s)];
+        ui.painter().add(egui::Shape::convex_polygon(triangle, self.theme.on_accent, Stroke::NONE));
+        if response.clicked() {
+            acts.push(Act::Play);
+        }
+        let mut y = room.bottom() + 28.0;
+        for (name, value) in facts.iter().take(6) {
+            let middle = all.center().x;
+            ui.painter().text(pos2(middle - 10.0, y), Align2::RIGHT_CENTER, name, FontId::proportional(13.5), self.theme.dim);
+            let rect = Rect::from_min_max(pos2(middle + 10.0, y - 12.0), pos2(all.right() - 20.0, y + 12.0));
+            clipped(ui, rect, value, FontId::proportional(13.5), self.theme.ink);
+            y += 24.0;
+        }
+    }
+
+    fn mesh(&mut self, ui: &mut Ui, m: &crate::mesh::Mesh) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        self.view.width = 1.0;
+        let now = if self.view.zoom == 0.0 { 1.0 } else { self.view.zoom };
+        let turned = response.drag_delta();
+        self.view.look.0 += turned.x * 0.01;
+        self.view.look.1 = (self.view.look.1 + turned.y * 0.01).clamp(-1.57, 1.57);
+        self.hold(ui, &response, rect.center(), now);
+        self.view.pan = Vec2::ZERO;
+        let zoom = if self.view.zoom == 0.0 { 1.0 } else { self.view.zoom };
+        // big models are drawn coarser while they turn
+        let fine = if turned != Vec2::ZERO && m.faces() > 100_000 { 0.4 } else { 1.0 };
+        let size = rect.size() * ui.ctx().pixels_per_point() * fine;
+        let want = (self.view.look.0, self.view.look.1, zoom, size.x as usize, size.y as usize);
+        if self.view.drawn != want && want.3 > 0 && want.4 > 0 {
+            let image = m.draw(want.3, want.4, want.0, want.1, zoom, self.theme.accent);
+            self.view.textures.insert(0, ui.ctx().load_texture("mesh", image, TextureOptions::LINEAR));
+            self.view.drawn = want;
+            if fine < 1.0 {
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(t) = self.view.textures.get(&0) {
+            ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+    }
+
+    fn bytes(&mut self, ui: &mut Ui, b: &[u8]) {
+        let font = FontId::monospace(self.text_size);
+        let row = ui.fonts(|f| f.row_height(&font)) + 3.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::both().auto_shrink(false).show_rows(ui, row, b.len().div_ceil(16), |ui, range| {
+            scroll_keys(ui);
+            for r in range {
+                let part = &b[r * 16..(r * 16 + 16).min(b.len())];
+                let hex: String = (0..16).map(|i| part.get(i).map_or("   ".into(), |c| format!("{c:02x} ")) + if i == 7 { " " } else { "" }).collect();
+                let plain: String = part.iter().map(|c| if (32..127).contains(c) { *c as char } else { '·' }).collect();
+                let mut job = LayoutJob::default();
+                job.append(&format!("{:08x}", r * 16), 16.0, TextFormat::simple(font.clone(), self.theme.dim));
+                job.append(&hex, 20.0, TextFormat::simple(font.clone(), self.theme.ink));
+                job.append(&plain, 12.0, TextFormat::simple(font.clone(), self.theme.accent));
+                ui.add(Label::new(job).extend());
+            }
+        });
+    }
+}
+
+impl eframe::App for Viewer {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        for (generation, path, loaded) in self.receive.try_iter().collect::<Vec<_>>() {
+            if generation != self.generation {
+                continue;
+            }
+            if path == self.path {
+                self.loaded = Some(loaded);
+                self.look_ahead(ctx);
+            } else {
+                self.ahead = Some((path, loaded));
+            }
+        }
+        let (dropped, focused) = ctx.input(|i| {
+            let file = i.raw.dropped_files.iter().find_map(|f| f.path.clone());
+            (file, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+        });
+        if focused {
+            // the wallpaper, and with it the colours, may have changed meanwhile
+            self.theme = Theme::read();
+            self.theme.apply(ctx);
+        }
+        if let Some(path) = dropped {
+            self.open(ctx, path);
+        }
+        if let Some(since) = self.show {
+            let left = Duration::from_secs(4).saturating_sub(since.elapsed());
+            if left.is_zero() {
+                self.show = Some(Instant::now());
+                let at = self.siblings.iter().position(|p| *p == self.path).unwrap_or(0);
+                let next = self.siblings.iter().cycle().skip(at + 1).take(self.siblings.len());
+                let next = next.filter(|p| picture::handles(&doc::extension(p))).next().cloned();
+                if let Some(p) = next.filter(|p| *p != self.path) {
+                    self.open(ctx, p);
+                }
+            }
+            ctx.request_repaint_after(left.max(Duration::from_millis(50)));
+        }
+        self.keys(ctx);
+        let mut acts = Vec::new();
+        if !self.full {
+            self.top(ctx, &mut acts);
+        }
+        self.find_bar(ctx);
+        if !self.full {
+            self.bottom(ctx);
+            if self.list {
+                self.side_list(ctx, &mut acts);
+            }
+        }
+        if self.info {
+            self.details(ctx, &mut acts);
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(self.theme.paper)).show(ctx, |ui| self.content(ui, &mut acts));
+        for act in acts {
+            self.act(ctx, act);
+        }
+    }
+}
+
+/// The arrow, page, Home and End keys, for the scroll area they are read in.
+fn scroll_keys(ui: &Ui) {
+    if ui.ctx().wants_keyboard_input() {
+        return;
+    }
+    let page = ui.clip_rect().height() * 0.9;
+    let by = ui.input(|i| {
+        let mut by = 0.0;
+        for (key, step) in [
+            (Key::ArrowUp, 60.0),
+            (Key::ArrowDown, -60.0),
+            (Key::PageUp, page),
+            (Key::PageDown, -page),
+            (Key::Home, 1e9),
+            (Key::End, -1e9),
+        ] {
+            by += i.num_presses(key) as f32 * step;
+        }
+        by
+    });
+    if by != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, by));
+    }
+}
+
+/// One line of text, cut with "…" where its room ends.
+fn clipped(ui: &Ui, rect: Rect, words: &str, font: FontId, colour: Color32) {
+    let mut job = LayoutJob::simple_singleline(words.chars().take(400).collect(), font, colour);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(0.0));
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let at = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, colour);
+}
+
+fn words_of(block: &Block) -> String {
+    match block {
+        Block::Heading(_, s) | Block::Para(s) | Block::Quote(s) | Block::Item { spans: s, .. } => s.iter().map(|x| x.0.as_str()).collect(),
+        Block::Code(t) => (0..t.lines.len()).map(|i| t.line(i)).collect::<Vec<_>>().join("\n"),
+        Block::Table(rows) => rows.iter().map(|r| r.join("\t")).collect::<Vec<_>>().join("\n"),
+        Block::Image(_) | Block::Rule => String::new(),
+    }
+}
+
+fn icon_for(path: &Path) -> &'static str {
+    let ext = doc::extension(path);
+    match ext.as_str() {
+        "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma" => ico::MUSIC,
+        e if media::handles(e) => ico::MOVIE,
+        e if picture::handles(e) => ico::PICTURE,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "bz2" | "tgz" | "xbps" | "deb" | "rpm" | "iso" => ico::ZIP,
+        "csv" | "tsv" | "xlsx" | "xls" | "ods" | "sqlite" | "db" => ico::TABLE,
+        "pdf" | "epub" | "cbz" => ico::PAGES,
+        "md" | "txt" | "docx" | "odt" | "rtf" | "html" | "pptx" | "log" => ico::TEXT,
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "go" | "java" | "sh" | "lua" | "qml" | "css" | "json" | "toml" | "yaml"
+        | "yml" => ico::CODE,
+        _ if path.is_dir() => ico::FOLDER,
+        _ => ico::FILE,
+    }
+}
+
+fn siblings(path: &Path) -> Vec<PathBuf> {
+    let Some(folder) = path.parent() else { return Vec::new() };
+    let hidden = |n: &OsStr| n.as_encoded_bytes().starts_with(b".");
+    let dir = path.is_dir();
+    let mut all: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !hidden(&e.file_name()) || e.path() == path)
+        .map(|e| e.path())
+        // beside a file, files; beside a folder, folders
+        .filter(|p| p.is_dir() == dir)
+        .collect();
+    all.sort_by_cached_key(|p| office::natural(&p.file_name().unwrap_or_default().to_string_lossy()));
+    all
+}
+
+fn since(ago: Duration) -> String {
+    let s = ago.as_secs();
+    let (n, unit) = match s {
+        0..60 => return "just now".into(),
+        60..3600 => (s / 60, "minute"),
+        3600..86400 => (s / 3600, "hour"),
+        86400..31_536_000 => (s / 86400, "day"),
+        _ => (s / 31_536_000, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
