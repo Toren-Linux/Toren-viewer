@@ -30,5 +30,7 @@ jobs:
           path: target/release/toren-viewer
           if-no-files-found: error
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg imagemagick p7zip-full
+      # Ubuntu has ImageMagick 6, where the command is still "convert"
+      - run: command -v magick || sudo ln -s "$(command -v convert)" /usr/local/bin/magick
       - run: cargo test --release --locked
       - run: cargo clippy --release --all-targets --locked -- -D warnings
