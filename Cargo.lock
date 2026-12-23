@@ -4138,6 +4138,7 @@ dependencies = [
  "hayro",
  "image",
  "jxl-oxide",
+ "libloading",
  "pulldown-cmark",
  "quick-xml 0.38.4",
  "resvg",

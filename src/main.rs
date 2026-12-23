@@ -10,6 +10,8 @@ mod mesh;
 mod office;
 mod pages;
 mod picture;
+mod player;
+mod sound;
 mod table;
 mod text;
 mod theme;
@@ -18,10 +20,11 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-const USAGE: &str = "Usage: toren-viewer FILE\n\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in the default app.";
+const USAGE: &str = "Usage: toren-viewer [--play] FILE\n\n  --play      start a video or sound at once\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in the default app.\nVideo and sound: Space play or pause, left/right 5 seconds, up/down volume, M mute.\nCtrl+left/right always changes the file.";
 
 fn main() -> eframe::Result<()> {
     let mut path = None;
+    let mut play = false;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -33,6 +36,7 @@ fn main() -> eframe::Result<()> {
                 return Ok(());
             }
             // read a file without a window: which reader took it, for tests and bug reports
+            Some("--play") => play = true,
             Some("--check") => {}
             _ => path = Some(PathBuf::from(arg)),
         }
@@ -64,6 +68,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Toren Viewer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::Viewer::new(cc, path)))),
+        Box::new(move |cc| Ok(Box::new(app::Viewer::new(cc, path, play)))),
     )
 }

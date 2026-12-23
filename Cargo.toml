@@ -19,6 +19,7 @@ flate2 = "1"
 hayro = "0.10"
 image = "0.25"
 jxl-oxide = { version = "0.12", features = ["image"] }
+libloading = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.38"
 resvg = "0.45"

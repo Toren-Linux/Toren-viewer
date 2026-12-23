@@ -15,7 +15,7 @@ Opens almost any file, read-only, in one window. Made for [Toren Linux](https://
 | Tables | Excel, OpenDocument, CSV, TSV, SQLite |
 | Code and text | Coloured by language, in any common encoding |
 | Archives | ZIP, 7z, tar and its compressed kinds; RAR, ISO, DEB, RPM and CAB with bsdtar |
-| Video and sound | A picture and the details with ffmpeg; plays in mpv |
+| Video and sound | Plays in the window with mpv's engine (`libmpv.so.2`); pictures, details and moving bars with ffmpeg |
 | 3D models | STL, OBJ, PLY, OFF |
 | Fonts | A sample of the letters |
 | Everything else | Its bytes |
@@ -37,6 +37,10 @@ Documents are shown as readable text with their headings, tables and pictures, n
 | Ctrl+K, Ctrl+Shift+C | Copy the content, copy the path |
 | Enter | Open in the default app |
 | Space, Esc | Close |
+| Ctrl+← Ctrl+→ | Previous or next file, also while something plays |
+
+Video and sound: Space plays and pauses, ← → jump 5 seconds, ↑ ↓ change the volume, M mutes.
+`toren-viewer --play FILE` starts at once.
 
 ## Build
 

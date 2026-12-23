@@ -94,7 +94,7 @@ impl Theme {
             s.spacing.button_padding = vec2(9.0, 5.0);
             s.spacing.menu_margin = Margin::same(6);
             s.spacing.scroll.bar_width = 7.0;
-            for (_, font) in s.text_styles.iter_mut() {
+            for font in s.text_styles.values_mut() {
                 font.size = font.size.max(13.5);
             }
         });

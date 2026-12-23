@@ -78,7 +78,7 @@ fn stl(b: &[u8]) -> Result<Vec<[V; 3]>> {
         }
         let f = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         let v = |c: &[u8]| [f(&c[0..]), f(&c[4..]), f(&c[8..])];
-        return Ok(b[84..].chunks_exact(50).map(|t| [v(&t[12..]), v(&t[24..]), v(&t[36..])]).collect());
+        return Ok(b[84..].as_chunks::<50>().0.iter().map(|t| [v(&t[12..]), v(&t[24..]), v(&t[36..])]).collect());
     }
     let (mut faces, mut corners) = (Vec::new(), Vec::new());
     for line in String::from_utf8_lossy(b).lines() {

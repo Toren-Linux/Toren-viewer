@@ -16,6 +16,8 @@ use eframe::egui::{
 use crate::doc::{self, Block, Doc, Loaded, Spans, human};
 use crate::text::Text;
 use crate::theme::{self, Theme};
+use crate::player::Player;
+use crate::sound::Spectrum;
 use crate::{media, office, picture};
 
 mod ico {
@@ -45,7 +47,14 @@ mod ico {
     pub const PAGES: &str = "\u{e415}";
     pub const TEXT: &str = "\u{e873}";
     pub const FILE: &str = "\u{e24d}";
+    pub const LOUD: &str = "\u{e050}";
+    pub const MUTE: &str = "\u{e04f}";
+    pub const WORDS: &str = "\u{e048}";
+    pub const NOTE: &str = "\u{e405}";
 }
+
+/// How many bars move with the sound.
+const BARS: usize = 48;
 
 /// What the user did to the current file's view.
 struct View {
@@ -74,6 +83,9 @@ struct View {
     hits: Vec<usize>,
     hit: usize,
     go: Option<usize>,
+    wave: Vec<f32>,
+    spectrum: Option<Spectrum>,
+    bars: Vec<f32>,
 }
 
 impl View {
@@ -102,6 +114,9 @@ impl View {
             hits: Vec::new(),
             hit: 0,
             go: None,
+            wave: Vec::new(),
+            spectrum: None,
+            bars: vec![0.0; BARS],
         }
     }
 }
@@ -126,6 +141,9 @@ pub struct Viewer {
     show: Option<Instant>,
     text_size: f32,
     message: Option<(String, Instant)>,
+    player: Option<Player>,
+    /// Play the first file at once.
+    play: bool,
 }
 
 enum Act {
@@ -137,14 +155,15 @@ enum Act {
     Find,
     Default,
     Folder,
-    Play,
+    /// Play from here, or play and pause.
+    Play(Option<f64>),
     CopyPath,
     CopyContent,
     Full,
 }
 
 impl Viewer {
-    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>, play: bool) -> Self {
         theme::fonts(&cc.egui_ctx);
         let theme = Theme::read();
         theme.apply(&cc.egui_ctx);
@@ -168,6 +187,8 @@ impl Viewer {
             show: None,
             text_size: 14.0,
             message: None,
+            player: None,
+            play,
         };
         let start = path.or_else(dirs::home_dir).unwrap_or_else(|| "/".into());
         me.open(&cc.egui_ctx, start);
@@ -181,6 +202,9 @@ impl Viewer {
         self.size = std::fs::metadata(&path).map_or(0, |m| m.len());
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         ctx.send_viewport_cmd(ViewportCommand::Title(name));
+        if let Some(p) = &mut self.player {
+            p.stop();
+        }
         self.path = path;
         self.generation += 1;
         self.started = Instant::now();
@@ -259,7 +283,7 @@ impl Viewer {
                     self.start("xdg-open", folder);
                 }
             }
-            Act::Play => self.start("mpv", self.path.clone()),
+            Act::Play(from) => self.play(ctx, from),
             Act::CopyPath => {
                 ctx.copy_text(self.path.to_string_lossy().into_owned());
                 self.say("Path copied");
@@ -269,6 +293,26 @@ impl Viewer {
                 self.full = !self.full;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.full));
             }
+        }
+    }
+
+    fn play(&mut self, ctx: &egui::Context, from: Option<f64>) {
+        let Some(Doc::Media(m)) = self.loaded.as_ref().map(|l| &l.doc) else { return };
+        let (video, seconds) = (m.video, m.seconds);
+        if self.player.is_none() {
+            match Player::new(ctx) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => return self.say(format!("{e:#}")),
+            }
+        }
+        let Some(p) = &mut self.player else { return };
+        match from {
+            _ if !p.on => {
+                p.length = seconds;
+                p.play(&self.path, from.unwrap_or(0.0), video);
+            }
+            Some(to) => p.seek(to),
+            None => p.toggle(),
         }
     }
 
@@ -338,11 +382,30 @@ impl Viewer {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+        let media = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(_)));
+        if media && (hit(none, Key::Space) || hit(none, Key::P)) {
+            self.act(ctx, Act::Play(None));
+        }
         if hit(none, Key::Space) || hit(none, Key::Q) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
+        if media && let Some(p) = self.player.as_mut().filter(|p| p.on) {
+            for (key, by) in [(Key::ArrowLeft, -5.0), (Key::ArrowRight, 5.0)] {
+                if hit(none, key) {
+                    p.seek(p.now() + by);
+                }
+            }
+            for (key, by) in [(Key::ArrowUp, 5.0), (Key::ArrowDown, -5.0)] {
+                if hit(none, key) {
+                    p.set_volume(p.volume + by);
+                }
+            }
+            if hit(none, Key::M) {
+                p.set_muted(!p.muted);
+            }
+        }
         for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
-            if hit(none, key) {
+            if hit(command, key) || hit(none, key) {
                 self.act(ctx, Act::Step(step));
             }
         }
@@ -379,15 +442,10 @@ impl Viewer {
             self.view.source = !self.view.source;
         }
         if hit(none, Key::P) {
-            if matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(_))) {
-                self.act(ctx, Act::Play);
-            } else {
-                self.view.paused = !self.view.paused;
-            }
+            self.view.paused = !self.view.paused;
         }
         if hit(none, Key::Enter) {
-            let media = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(_)));
-            self.act(ctx, if media { Act::Play } else { Act::Default });
+            self.act(ctx, Act::Default);
         }
     }
 
@@ -987,13 +1045,11 @@ impl Viewer {
             }
             Block::Table(rows) => self.small_table(ui, rows, i, width, size),
             Block::Image(image) => {
-                if !self.view.textures.contains_key(&i) {
-                    let t = ui.ctx().load_texture(format!("block{i}"), image.clone(), TextureOptions::LINEAR);
-                    self.view.textures.insert(i, t);
-                }
+                let make = || ui.ctx().load_texture(format!("block{i}"), image.clone(), TextureOptions::LINEAR);
+                let texture = self.view.textures.entry(i).or_insert_with(make).id();
                 let own = vec2(image.size[0] as f32, image.size[1] as f32);
                 let by = (width / own.x).min(1.0);
-                ui.image((self.view.textures[&i].id(), own * by));
+                ui.image((texture, own * by));
             }
             Block::Rule => {
                 let (rect, _) = ui.allocate_exact_size(vec2(width, 21.0), Sense::hover());
@@ -1181,35 +1237,225 @@ impl Viewer {
     }
 
     fn media(&mut self, ui: &mut Ui, m: &media::Media, facts: &[(String, String)], acts: &mut Vec<Act>) {
-        let all = ui.available_rect_before_wrap();
-        let foot = 24.0 * facts.len().min(6) as f32 + 90.0;
-        let room = Rect::from_min_max(all.min + vec2(24.0, 24.0), pos2(all.right() - 24.0, (all.bottom() - foot).max(all.top() + 120.0)));
-        let mut place = Rect::from_center_size(room.center(), vec2(160.0, 160.0));
-        if let Some(poster) = &m.poster {
-            let t = self.view.textures.entry(0).or_insert_with(|| ui.ctx().load_texture("poster", poster.clone(), TextureOptions::LINEAR));
-            let own = t.size_vec2();
-            place = Rect::from_center_size(room.center(), own * (room.width() / own.x).min(room.height() / own.y).min(1.5));
-            let tint = if m.wave { self.theme.accent } else { Color32::WHITE };
-            ui.painter().image(t.id(), place, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+        let ctx = ui.ctx().clone();
+        if let Some(wave) = m.wave.as_ref().filter(|_| self.view.wave.is_empty()) {
+            match wave.try_recv() {
+                Ok(w) => self.view.wave = w,
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(_) => {}
+            }
         }
-        let response = ui.interact(place, ui.id().with("play"), Sense::click()).on_hover_text("Play in mpv  (P)");
-        let centre = place.center();
-        let size = if response.hovered() { 40.0 } else { 36.0 };
+        if std::mem::take(&mut self.play) {
+            acts.push(Act::Play(None));
+        }
+        if let Some(trouble) = self.player.as_mut().and_then(Player::update) {
+            self.say(format!("It could not be played: {trouble}"));
+        }
+        let all = ui.available_rect_before_wrap();
+        let still = ctx.input(|i| i.pointer.time_since_last_movement()) > 2.5;
+        let on = self.player.as_ref().is_some_and(|p| p.on);
+        let moving = self.player.as_ref().is_some_and(Player::moving);
+        // over a full-screen video the controls and the pointer go away
+        let hide = self.full && m.video && moving && still;
+        const BAR: f32 = 58.0;
+        let bar = Rect::from_min_max(pos2(all.left(), all.bottom() - BAR), all.max);
+        let room = if self.full && m.video { all } else { Rect::from_min_max(all.min, pos2(all.right(), bar.top())) };
+        if m.video {
+            self.film(ui, m, room, on, acts);
+        } else {
+            self.sound(ui, m, room, facts, acts);
+        }
+        if hide {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else {
+            ui.painter().rect_filled(bar, 0.0, self.theme.surface.gamma_multiply(if self.full { 0.9 } else { 1.0 }));
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(14.0, 10.0))).layout(Layout::left_to_right(Align::Center)));
+            self.controls(&mut inner, m, acts);
+        }
+        if moving {
+            ctx.request_repaint_after(Duration::from_millis(if m.video { 250 } else { 16 }));
+        }
+    }
+
+    fn play_button(&self, ui: &Ui, centre: Pos2, size: f32) {
         ui.painter().circle_filled(centre, size, self.theme.accent);
         let s = size * 0.42;
         let triangle = vec![centre + vec2(-s * 0.7, -s), centre + vec2(s * 1.1, 0.0), centre + vec2(-s * 0.7, s)];
         ui.painter().add(egui::Shape::convex_polygon(triangle, self.theme.on_accent, Stroke::NONE));
+    }
+
+    fn poster(&mut self, ui: &Ui, m: &media::Media, room: Rect) -> Option<Rect> {
+        let poster = m.poster.as_ref()?;
+        let t = self.view.textures.entry(0).or_insert_with(|| ui.ctx().load_texture("poster", poster.clone(), TextureOptions::LINEAR));
+        let own = t.size_vec2();
+        let place = Rect::from_center_size(room.center(), own * (room.width() / own.x).min(room.height() / own.y));
+        ui.painter().image(t.id(), place, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        Some(place)
+    }
+
+    fn film(&mut self, ui: &mut Ui, m: &media::Media, room: Rect, on: bool, acts: &mut Vec<Act>) {
+        let response = ui.interact(room, ui.id().with("film"), Sense::click());
+        ui.painter().rect_filled(room, 0.0, Color32::BLACK);
+        let size = self.player.as_ref().map_or([0.0; 2], |p| p.size);
+        if !on || size[0] < 1.0 || size[1] < 1.0 {
+            self.poster(ui, m, room);
+        }
+        match self.player.as_ref().filter(|p| p.on) {
+            Some(p) if size[0] >= 1.0 && size[1] >= 1.0 => {
+                let own = vec2(size[0] as f32, size[1] as f32);
+                let fit = own * (room.width() / own.x).min(room.height() / own.y);
+                ui.painter().add(p.picture(Rect::from_center_size(room.center(), fit)));
+            }
+            // out of sight, but painted: this is where mpv meets the graphics driver
+            Some(p) => {
+                ui.painter().add(p.picture(Rect::from_min_size(room.min, vec2(1.0, 1.0))));
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+            None => self.play_button(ui, room.center(), if response.hovered() { 40.0 } else { 36.0 }),
+        }
+        if response.double_clicked() {
+            acts.push(Act::Full);
+        }
+        // the second click of a double click undoes the pause of the first
         if response.clicked() {
-            acts.push(Act::Play);
+            acts.push(Act::Play(None));
         }
-        let mut y = room.bottom() + 28.0;
-        for (name, value) in facts.iter().take(6) {
-            let middle = all.center().x;
-            ui.painter().text(pos2(middle - 10.0, y), Align2::RIGHT_CENTER, name, FontId::proportional(13.5), self.theme.dim);
-            let rect = Rect::from_min_max(pos2(middle + 10.0, y - 12.0), pos2(all.right() - 20.0, y + 12.0));
-            clipped(ui, rect, value, FontId::proportional(13.5), self.theme.ink);
-            y += 24.0;
+    }
+
+    fn sound(&mut self, ui: &mut Ui, m: &media::Media, room: Rect, facts: &[(String, String)], acts: &mut Vec<Act>) {
+        let fact = |name: &str| facts.iter().find(|f| f.0 == name).map(|f| f.1.clone());
+        let inside = room.shrink2(vec2(40.0, 24.0));
+        let wide = inside.width().min(760.0);
+        let column = Rect::from_center_size(inside.center(), vec2(wide, inside.height()));
+        // from the bottom: waveform, bars, names, and the cover in what is left
+        let wave = Rect::from_min_max(pos2(column.left(), column.bottom() - 70.0), column.max);
+        let tall = (column.height() * 0.3).clamp(60.0, 190.0);
+        let bars = Rect::from_min_max(pos2(column.left(), wave.top() - 22.0 - tall), pos2(column.right(), wave.top() - 22.0));
+        let names = pos2(column.center().x, bars.top() - 40.0);
+        let above = Rect::from_min_max(column.min, pos2(column.right(), names.y - 34.0));
+        let side = above.height().min(300.0);
+        if side > 50.0 {
+            let square = Rect::from_center_size(above.center(), vec2(side, side));
+            if self.poster(ui, m, square).is_none() {
+                let disc = (side / 2.0).min(64.0);
+                ui.painter().circle_filled(square.center(), disc, self.theme.raised);
+                if self.icons {
+                    ui.painter().text(square.center(), Align2::CENTER_CENTER, ico::NOTE, theme::icon(disc), self.theme.accent);
+                }
+            }
         }
+        let title = fact("Title").unwrap_or_else(|| self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let by = [fact("Artist"), fact("Album")].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+        let short = |s: &str| if s.chars().count() > 60 { s.chars().take(59).chain(['…']).collect() } else { s.to_string() };
+        ui.painter().text(names, Align2::CENTER_CENTER, short(&title), FontId::new(20.0, theme::strong()), self.theme.ink);
+        ui.painter().text(names + vec2(0.0, 24.0), Align2::CENTER_CENTER, short(&by), FontId::proportional(13.5), self.theme.dim);
+
+        let (now, length, moving) = match self.player.as_ref().filter(|p| p.on) {
+            Some(p) => (p.now(), p.length, p.moving()),
+            None => (0.0, m.seconds, false),
+        };
+        let goal = if moving {
+            self.view.spectrum.get_or_insert_with(|| Spectrum::new(&self.path)).bars(now, BARS)
+        } else {
+            vec![0.0; BARS]
+        };
+        // quick to rise and slow to fall, as the eye expects
+        let past = ui.input(|i| i.stable_dt).min(0.1);
+        let step = bars.width() / BARS as f32;
+        for (i, (bar, goal)) in self.view.bars.iter_mut().zip(goal).enumerate() {
+            let speed = if goal > *bar { 28.0 } else { 7.0 };
+            *bar += (goal - *bar) * (1.0 - (-speed * past).exp());
+            let high = (*bar * bars.height()).max(3.0);
+            let x = bars.left() + step * i as f32;
+            let shape = Rect::from_min_max(pos2(x + step * 0.16, bars.bottom() - high), pos2(x + step * 0.84, bars.bottom()));
+            ui.painter().rect_filled(shape, step * 0.3, self.theme.accent.gamma_multiply(0.45 + 0.55 * *bar));
+        }
+        if self.view.bars.iter().any(|b| *b > 0.005) {
+            ui.ctx().request_repaint();
+        }
+
+        let response = ui.interact(wave.expand2(vec2(0.0, 6.0)), ui.id().with("wave"), Sense::click_and_drag());
+        let part = if length > 0.0 { (now / length) as f32 } else { 0.0 };
+        let count = self.view.wave.len().max(1);
+        let step = wave.width() / count as f32;
+        for (i, peak) in self.view.wave.iter().enumerate() {
+            let high = (peak * wave.height()).max(2.0);
+            let x = wave.left() + step * i as f32;
+            let shape = Rect::from_center_size(pos2(x + step / 2.0, wave.center().y), vec2(step * 0.6, high));
+            let played = (i as f32 + 0.5) / count as f32 <= part;
+            let colour = if played { self.theme.accent } else { self.theme.dim.gamma_multiply(0.45) };
+            ui.painter().rect_filled(shape, step * 0.3, colour);
+        }
+        if let Some(at) = response.hover_pos().filter(|_| length > 0.0) {
+            let to = ((at.x - wave.left()) / wave.width()).clamp(0.0, 1.0) as f64 * length;
+            ui.painter().vline(at.x.clamp(wave.left(), wave.right()), wave.y_range(), Stroke::new(1.0_f32, self.theme.ink));
+            ui.painter().text(pos2(at.x, wave.top() - 4.0), Align2::CENTER_BOTTOM, media::clock(to), FontId::proportional(12.0), self.theme.ink);
+            if response.clicked() || response.drag_stopped() {
+                acts.push(Act::Play(Some(to)));
+            }
+        }
+    }
+
+    fn controls(&mut self, ui: &mut Ui, m: &media::Media, acts: &mut Vec<Act>) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let on = self.player.as_ref().is_some_and(|p| p.on);
+        let moving = self.player.as_ref().is_some_and(Player::moving);
+        let (icon, word) = if moving { (ico::PAUSE, "Pause") } else { (ico::PLAY, "Play") };
+        if self.button(ui, icon, word, "Play or pause  (Space)", true) {
+            acts.push(Act::Play(None));
+        }
+        let (now, length) = self.player.as_ref().filter(|p| p.on).map_or((0.0, m.seconds), |p| (p.now(), p.length));
+        let dim = self.theme.dim;
+        let small = |s: String| RichText::new(s).size(12.5).color(dim);
+        ui.add(Label::new(small(media::clock(now))).selectable(false));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if m.video && self.button(ui, ico::FULL, "Full", "Full screen  (F, or double click)", self.full) {
+                acts.push(Act::Full);
+            }
+            let (muted, volume, speed) = self.player.as_ref().map_or((false, 100.0, 1.0), |p| (p.muted, p.volume, p.speed));
+            if on {
+                let mut to = volume as f32;
+                ui.spacing_mut().slider_width = 80.0;
+                let slider = egui::Slider::new(&mut to, 0.0..=100.0).show_value(false).trailing_fill(true);
+                let changed = ui.add(slider).on_hover_text(format!("Volume {volume:.0}%  (↑ ↓)")).changed();
+                let mute = self.button(ui, if muted { ico::MUTE } else { ico::LOUD }, "Sound", "Mute  (M)", muted);
+                let next = [1.0, 1.25, 1.5, 2.0, 0.5, 0.75].into_iter().cycle().skip_while(|s| *s != speed).nth(1);
+                let faster = ui.add(egui::Button::new(small(format!("{speed}×"))).fill(Color32::TRANSPARENT)).on_hover_text("Speed").clicked();
+                let words = m.video && self.button(ui, ico::WORDS, "Subs", "Next subtitles", false);
+                if let Some(p) = &mut self.player {
+                    if changed {
+                        p.set_volume(to as f64);
+                    }
+                    if mute {
+                        p.set_muted(!muted);
+                    }
+                    if faster {
+                        p.set_speed(next.unwrap_or(1.0));
+                    }
+                    if words {
+                        p.next_subtitles();
+                    }
+                }
+            }
+            ui.add(Label::new(small(media::clock(length))).selectable(false));
+            // the place in the file, in all the room between
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click_and_drag());
+            let line = Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, if response.hovered() { 6.0 } else { 4.0 }));
+            let mut part = if length > 0.0 { (now / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            if let Some(at) = response.interact_pointer_pos().filter(|_| length > 0.0) {
+                part = ((at.x - line.left()) / line.width()).clamp(0.0, 1.0);
+                if response.clicked() || response.dragged() {
+                    let to = part as f64 * length;
+                    if (to - now).abs() > 0.2 || response.clicked() {
+                        acts.push(Act::Play(Some(to)));
+                    }
+                }
+            }
+            let knob = pos2(line.left() + line.width() * part, line.center().y);
+            ui.painter().rect_filled(line, 3.0, self.theme.hover);
+            ui.painter().rect_filled(Rect::from_min_max(line.min, pos2(knob.x, line.bottom())), 3.0, self.theme.accent);
+            ui.painter().circle_filled(knob, if response.hovered() { 7.0 } else { 5.0 }, self.theme.accent);
+        });
     }
 
     fn mesh(&mut self, ui: &mut Ui, m: &crate::mesh::Mesh) {
@@ -1260,6 +1506,12 @@ impl Viewer {
 }
 
 impl eframe::App for Viewer {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(p), Some(gl)) = (self.player.take(), gl) {
+            p.close(gl);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         for (generation, path, loaded) in self.receive.try_iter().collect::<Vec<_>>() {
             if generation != self.generation {
@@ -1289,8 +1541,8 @@ impl eframe::App for Viewer {
             if left.is_zero() {
                 self.show = Some(Instant::now());
                 let at = self.siblings.iter().position(|p| *p == self.path).unwrap_or(0);
-                let next = self.siblings.iter().cycle().skip(at + 1).take(self.siblings.len());
-                let next = next.filter(|p| picture::handles(&doc::extension(p))).next().cloned();
+                let mut next = self.siblings.iter().cycle().skip(at + 1).take(self.siblings.len());
+                let next = next.find(|p| picture::handles(&doc::extension(p))).cloned();
                 if let Some(p) = next.filter(|p| *p != self.path) {
                     self.open(ctx, p);
                 }
