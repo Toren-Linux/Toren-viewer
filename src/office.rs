@@ -46,7 +46,7 @@ fn resolve(folder: &str, target: &str) -> String {
 
 fn attr(e: &BytesStart, name: &str) -> Option<String> {
     let found = e.attributes().flatten().find(|a| a.key.local_name().as_ref() == name.as_bytes())?;
-    Some(found.unescape_value().ok()?.into_owned())
+    Some(found.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned())
 }
 
 fn rels(zip: &mut Zip, part: &str) -> HashMap<String, String> {
@@ -361,9 +361,11 @@ pub fn epub(path: &Path) -> Result<Loaded> {
     let xml = member(&mut zip, &package)?;
     let mut reader = Reader::from_reader(&xml[..]);
     let (mut files, mut order) = (HashMap::new(), Vec::new());
-    let (mut facts, mut naming) = (Vec::new(), None);
+    let (mut facts, mut naming, mut text) = (Vec::new(), None::<&str>, String::new());
     loop {
-        match reader.read_event()? {
+        let event = reader.read_event()?;
+        let empty = matches!(event, Event::Empty(_));
+        match event {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 b"item" => {
                     if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
@@ -371,13 +373,23 @@ pub fn epub(path: &Path) -> Result<Loaded> {
                     }
                 }
                 b"itemref" => order.extend(attr(&e, "idref")),
-                b"title" => naming = Some("Title"),
-                b"creator" => naming = Some("Author"),
+                b"title" if !empty => {
+                    naming = Some("Title");
+                    text.clear();
+                }
+                b"creator" if !empty => {
+                    naming = Some("Author");
+                    text.clear();
+                }
                 _ => naming = None,
             },
-            Event::Text(t) => {
-                if let Some(n) = naming.take() {
-                    facts.push((n.to_string(), t.decode()?.into_owned()));
+            Event::Text(t) if naming.is_some() => text.push_str(&t.decode()?),
+            Event::GeneralRef(r) if naming.is_some() => text.extend(entity(&r)),
+            Event::End(e) if matches!(e.local_name().as_ref(), b"title" | b"creator") => {
+                if let Some(n) = naming.take()
+                    && !text.is_empty()
+                {
+                    facts.push((n.to_string(), std::mem::take(&mut text)));
                 }
             }
             Event::Eof => break,
@@ -526,4 +538,19 @@ pub fn rtf(path: &Path) -> Result<Loaded> {
     out.push(Block::Para(spans));
     out.retain(|b| !matches!(b, Block::Para(s) if s.iter().all(|s| s.0.trim().is_empty())));
     Ok(rich(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docx_unescapes_general_refs_in_text() {
+        let xml = br#"<w:document><w:body><w:p><w:r><w:t>a &lt; b &amp; &#99; &#x64; &gt; &quot;e&quot; &apos;f&apos;</w:t></w:r></w:p></w:body></w:document>"#;
+        let blocks = ooxml(xml, &mut |_| None).unwrap();
+        assert_eq!(blocks.len(), 1);
+        let Block::Para(spans) = &blocks[0] else { panic!("expected paragraph") };
+        let text: String = spans.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(text, "a < b & c d > \"e\" 'f'");
+    }
 }

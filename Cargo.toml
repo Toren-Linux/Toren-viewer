@@ -21,9 +21,9 @@ image = "0.25"
 jxl-oxide = { version = "0.12", features = ["image"] }
 libloading = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
-quick-xml = "0.38"
+quick-xml = "0.41"
 resvg = "0.45"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json = "1"
 sevenz-rust2 = { version = "0.30", default-features = false }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }

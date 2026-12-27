@@ -88,7 +88,7 @@ pub fn sqlite(path: &Path) -> Result<Loaded> {
         let quoted = name.replace('"', "\"\"");
         let Ok(mut q) = db.prepare(&format!("select * from \"{quoted}\" limit 2001")) else { continue };
         let columns = q.column_count().min(MAX_COLUMNS);
-        let mut rows = vec![q.column_names().iter().take(columns).map(|c| c.to_string()).collect::<Vec<_>>()];
+        let mut rows = vec![q.column_names().take(columns).map(|c| c.to_string()).collect::<Vec<_>>()];
         let mut found = q.query([])?;
         while let Ok(Some(row)) = found.next() {
             rows.push((0..columns).map(|i| match row.get_ref(i) {
@@ -110,4 +110,26 @@ pub fn sqlite(path: &Path) -> Result<Loaded> {
         loaded = loaded.note("Only the first 2000 rows of each table are shown");
     }
     Ok(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_keeps_column_names_and_rows() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Connection::open(file.path()).unwrap();
+        db.execute_batch("CREATE TABLE items (id INTEGER, label TEXT); INSERT INTO items VALUES (1, 'one');").unwrap();
+        drop(db);
+
+        let loaded = sqlite(file.path()).unwrap();
+        let Doc::Tables(sheets) = loaded.doc else { panic!("expected tables") };
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].name, "items");
+        assert!(sheets[0].head);
+        assert_eq!(sheets[0].rows.len(), 2);
+        assert_eq!(sheets[0].rows[0], ["id", "label"]);
+        assert_eq!(sheets[0].rows[1], ["1", "one"]);
+    }
 }
