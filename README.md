@@ -36,7 +36,7 @@ Documents are shown as readable text with their headings, tables and pictures, n
 | I B | Details, files in the folder |
 | F | Full screen |
 | Ctrl+K, Ctrl+Shift+C | Copy the content, copy the path |
-| Enter | Open in the default app |
+| Enter | Open in another app |
 | Space, Esc | Close |
 | Ctrl+← Ctrl+→ | Previous or next file, also while something plays |
 

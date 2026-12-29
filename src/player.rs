@@ -22,8 +22,11 @@ const FORMAT_STRING: c_int = 1;
 const FORMAT_FLAG: c_int = 3;
 const FORMAT_DOUBLE: c_int = 5;
 const EVENT_NONE: c_int = 0;
+const EVENT_START_FILE: c_int = 6;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_PROPERTY: c_int = 22;
+const END_EOF: c_int = 0;
+const END_QUIT: c_int = 3;
 const END_ERROR: c_int = 4;
 const PARAM_API: c_int = 1;
 const PARAM_GL_INIT: c_int = 2;
@@ -437,13 +440,19 @@ impl Player {
             let event = unsafe { &*(e.api.wait)(e.mpv, 0.0) };
             match event.id {
                 EVENT_NONE => break,
+                EVENT_START_FILE => self.ended = false,
                 EVENT_END_FILE if !event.data.is_null() => {
                     // SAFETY: this event carries an `mpv_event_end_file`
                     let end = unsafe { &*(event.data as *const EndFile) };
-                    if end.reason == END_ERROR {
-                        // SAFETY: mpv returns a string that is never freed
-                        let why = unsafe { CStr::from_ptr((e.api.error)(end.error)) };
-                        trouble = Some(why.to_string_lossy().into_owned());
+                    match end.reason {
+                        END_EOF => self.ended = true,
+                        END_QUIT => self.on = false,
+                        END_ERROR => {
+                            // SAFETY: mpv returns a string that is never freed
+                            let why = unsafe { CStr::from_ptr((e.api.error)(end.error)) };
+                            trouble = Some(why.to_string_lossy().into_owned());
+                        }
+                        _ => {}
                     }
                 }
                 EVENT_PROPERTY if !event.data.is_null() => {

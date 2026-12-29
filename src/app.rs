@@ -13,12 +13,13 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 
+use crate::awake::Awake;
 use crate::doc::{self, Block, Doc, Loaded, Spans, human};
 use crate::text::Text;
 use crate::theme::{self, Theme};
 use crate::player::Player;
 use crate::sound::Spectrum;
-use crate::{media, office, picture};
+use crate::{apps, media, office, picture};
 
 mod ico {
     pub const LIST: &str = "\u{f114}";
@@ -56,6 +57,17 @@ mod ico {
 /// How many bars move with the sound.
 const BARS: usize = 48;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollKind {
+    None,
+    Pages,
+    Text,
+    Rich,
+    Table(usize),
+    Listing,
+    Bytes,
+}
+
 /// What the user did to the current file's view.
 struct View {
     /// 0 fits the window.
@@ -85,6 +97,14 @@ struct View {
     hits: Vec<usize>,
     hit: usize,
     go: Option<usize>,
+    /// Last scroll offset, scale and viewport, so zooming keeps the middle still.
+    scroll: Vec2,
+    scroll_scale: f32,
+    scroll_view: Vec2,
+    scroll_kind: ScrollKind,
+    /// Rich view: the block in the middle and the part of it, plus frames left to refine after zooming.
+    rich_anchor: Option<(usize, f32)>,
+    rich_fix: u8,
     wave: Vec<f32>,
     spectrum: Option<Spectrum>,
     bars: Vec<f32>,
@@ -117,6 +137,12 @@ impl View {
             hits: Vec::new(),
             hit: 0,
             go: None,
+            scroll: Vec2::ZERO,
+            scroll_scale: 0.0,
+            scroll_view: Vec2::ZERO,
+            scroll_kind: ScrollKind::None,
+            rich_anchor: None,
+            rich_fix: 0,
             wave: Vec::new(),
             spectrum: None,
             bars: vec![0.0; BARS],
@@ -126,6 +152,8 @@ impl View {
 
 /// The shortest time between two frames, as there is no vsync to wait for.
 const FRAME: Duration = Duration::from_millis(6);
+const RICH_TOP: f32 = 22.0;
+const RICH_GAP: f32 = 10.0;
 
 pub struct Viewer {
     last_frame: Instant,
@@ -140,6 +168,8 @@ pub struct Viewer {
     started: Instant,
     send: Sender<(u64, PathBuf, Loaded)>,
     receive: Receiver<(u64, PathBuf, Loaded)>,
+    notice_send: Sender<String>,
+    notice_receive: Receiver<String>,
     /// The next picture, read before it is asked for.
     ahead: Option<(PathBuf, Loaded)>,
     list: bool,
@@ -149,6 +179,7 @@ pub struct Viewer {
     text_size: f32,
     message: Option<(String, Instant)>,
     player: Option<Player>,
+    awake: Awake,
     /// Play the first file at once.
     play: bool,
 }
@@ -175,6 +206,7 @@ impl Viewer {
         let theme = Theme::read();
         theme.apply(&cc.egui_ctx);
         let (send, receive) = channel();
+        let (notice_send, notice_receive) = channel();
         let mut me = Self {
             last_frame: Instant::now(),
             theme,
@@ -188,6 +220,8 @@ impl Viewer {
             started: Instant::now(),
             send,
             receive,
+            notice_send,
+            notice_receive,
             ahead: None,
             list: false,
             info: false,
@@ -196,6 +230,7 @@ impl Viewer {
             text_size: 14.0,
             message: None,
             player: None,
+            awake: Awake::default(),
             play,
         };
         let start = path.or_else(dirs::home_dir).unwrap_or_else(|| "/".into());
@@ -213,6 +248,7 @@ impl Viewer {
         if let Some(p) = &mut self.player {
             p.stop();
         }
+        self.awake.set(false);
         self.path = path;
         self.generation += 1;
         self.started = Instant::now();
@@ -285,7 +321,7 @@ impl Viewer {
                 self.view.find.get_or_insert_default();
                 self.view.focus_find = true;
             }
-            Act::Default => self.start("xdg-open", self.path.clone()),
+            Act::Default => self.open_other(ctx),
             Act::Folder => {
                 if let Some(folder) = self.path.parent().map(Path::to_path_buf) {
                     self.start("xdg-open", folder);
@@ -322,6 +358,18 @@ impl Viewer {
             Some(to) => p.seek(to),
             None => p.toggle(),
         }
+    }
+
+    fn open_other(&self, ctx: &egui::Context) {
+        let (path, send, ctx) = (self.path.clone(), self.notice_send.clone(), ctx.clone());
+        // only plain-text documents and source-backed formats fall back to text/plain
+        let is_text = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Text(_) | Doc::Rich { source: Some(_), .. }));
+        std::thread::spawn(move || {
+            if let Err(words) = apps::open_other(&path, is_text) {
+                let _ = send.send(words);
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn start(&mut self, program: &str, path: PathBuf) {
@@ -361,6 +409,8 @@ impl Viewer {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.view.find = None;
                 self.view.hits.clear();
+                self.view.hit = 0;
+                self.view.go = None;
             }
             return;
         }
@@ -384,6 +434,8 @@ impl Viewer {
             if self.view.find.is_some() {
                 self.view.find = None;
                 self.view.hits.clear();
+                self.view.hit = 0;
+                self.view.go = None;
             } else if self.full {
                 self.act(ctx, Act::Full);
             } else {
@@ -457,6 +509,7 @@ impl Viewer {
         }
         if hit(none, Key::U) {
             self.view.source = !self.view.source;
+            self.search();
         }
         if hit(none, Key::P) {
             self.view.paused = !self.view.paused;
@@ -470,6 +523,7 @@ impl Viewer {
         let Some(query) = self.view.find.as_ref().map(|q| q.to_lowercase()) else { return };
         self.view.hits.clear();
         self.view.hit = 0;
+        self.view.go = None;
         if query.is_empty() {
             return;
         }
@@ -538,7 +592,7 @@ impl Viewer {
         if self.button(ui, ico::INFO, "Info", "Details  (I)", self.info) {
             self.info = !self.info;
         }
-        if self.button(ui, ico::OPEN, "Open", "Open in its default app  (Enter)", false) {
+        if self.button(ui, ico::OPEN, "Open", "Open in another app  (Enter)", false) {
             acts.push(Act::Default);
         }
         if self.button(ui, ico::COPY, "Copy", "Copy all of it  (Ctrl+K)", false) {
@@ -621,14 +675,14 @@ impl Viewer {
                     step = if back { -1 } else { 1 };
                     edit.request_focus();
                 }
-                if step != 0 && count > 0 {
-                    self.view.hit = (self.view.hit as isize + step).rem_euclid(count as isize) as usize;
-                    self.view.go = Some(self.view.hits[self.view.hit]);
+                if let Some((hit, go)) = step_hit(&self.view.hits, self.view.hit, step) {
+                    self.view.hit = hit;
+                    self.view.go = Some(go);
                 }
                 let said = match (count, self.view.find.as_deref()) {
                     (_, Some("") | None) => String::new(),
                     (0, _) => "No matches".into(),
-                    (n, _) => format!("{} of {n}", self.view.hit + 1),
+                    (n, _) => format!("{} of {n}", self.view.hit.min(n - 1) + 1),
                 };
                 ui.label(RichText::new(said).color(self.theme.dim));
             });
@@ -848,21 +902,28 @@ impl Viewer {
         let widest = p.sizes.iter().map(|s| s[0]).fold(1.0, f32::max);
         let fit = ((ui.available_width() - 40.0) / widest).clamp(0.05, 1.6);
         self.view.width = fit;
-        let zoom = if self.view.zoom == 0.0 { fit } else { self.view.zoom };
+        let mut zoom = if self.view.zoom == 0.0 { fit } else { self.view.zoom };
         let pinch = ui.input(|i| i.zoom_delta());
         if pinch != 1.0 {
-            self.view.zoom = (zoom * pinch).clamp(0.05, 8.0);
+            zoom = (zoom * pinch).clamp(0.05, 8.0);
+            self.view.zoom = zoom;
         }
-        let mut tops = Vec::with_capacity(p.sizes.len());
-        let mut y = GAP;
-        for s in &p.sizes {
-            tops.push(y);
-            y += s[1] * zoom + GAP;
-        }
+        let tops = page_tops(&p.sizes, zoom, GAP);
+        let y = tops.last().zip(p.sizes.last()).map_or(GAP, |(t, s)| t + s[1] * zoom + GAP);
         let whole = vec2(widest * zoom, y);
         let want = zoom * ui.ctx().pixels_per_point();
         let mut keep = HashSet::new();
-        ScrollArea::both().auto_shrink(false).show_viewport(ui, |ui, seen| {
+        let mut area = ScrollArea::both().auto_shrink(false);
+        if self.view.scroll_kind == ScrollKind::Pages
+            && self.view.scroll_scale > 0.0
+            && (self.view.scroll_scale - zoom).abs() > 0.0001
+        {
+            let next = zoom_page_offset(self.view.scroll, self.view.scroll_view, &p.sizes, GAP, self.view.scroll_scale, zoom);
+            area = area.scroll_offset(next);
+        }
+        let mut seen_size = self.view.scroll_view;
+        let out = area.show_viewport(ui, |ui, seen| {
+            seen_size = seen.size();
             scroll_keys(ui);
             let space = vec2(whole.x.max(ui.available_width()), whole.y);
             let (all, _) = ui.allocate_exact_size(space, Sense::hover());
@@ -884,6 +945,10 @@ impl Viewer {
             keep.insert(first.saturating_sub(1));
             keep.extend(keep.iter().max().map(|l| (l + 1).min(tops.len() - 1)));
         });
+        self.view.scroll = out.state.offset;
+        self.view.scroll_scale = zoom;
+        self.view.scroll_view = seen_size;
+        self.view.scroll_kind = ScrollKind::Pages;
         for i in &keep {
             let drawn = self.view.scales.get(i).is_some_and(|s| (s / want - 1.0).abs() < 0.05);
             if !drawn && !self.view.asked.contains_key(i) {
@@ -920,11 +985,18 @@ impl Viewer {
         let numbers = t.lines.len().to_string().len();
         let mut area = ScrollArea::both().auto_shrink(false);
         if let Some(go) = self.view.go.take() {
+            let go = go.min(t.lines.len().saturating_sub(1));
             area = area.vertical_scroll_offset((go as f32 * row - ui.available_height() / 3.0).max(0.0));
+        } else if self.view.scroll_kind == ScrollKind::Text
+            && self.view.scroll_scale > 0.0
+            && (self.view.scroll_scale - row).abs() > 0.01
+        {
+            let next = zoom_row_offset(self.view.scroll.y, self.view.scroll_view.y, self.view.scroll_scale, row);
+            area = area.vertical_scroll_offset(next);
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         let wide = ui.fonts(|f| f.glyph_width(&FontId::monospace(self.text_size), 'm')) * (t.widest + numbers + 5) as f32;
-        area.show_rows(ui, row, t.lines.len(), |ui, range| {
+        let out = area.show_rows(ui, row, t.lines.len(), |ui, range| {
             scroll_keys(ui);
             ui.set_min_width(wide);
             for i in range {
@@ -939,6 +1011,10 @@ impl Viewer {
                 });
             }
         });
+        self.view.scroll = out.state.offset;
+        self.view.scroll_scale = row;
+        self.view.scroll_view = out.inner_rect.size();
+        self.view.scroll_kind = ScrollKind::Text;
     }
 
     /// The bar behind a line the search found.
@@ -950,7 +1026,7 @@ impl Viewer {
     }
 
     fn rich(&mut self, ui: &mut Ui, blocks: &[Block]) {
-        let width = (ui.available_width() - 56.0).min(self.text_size * 56.0);
+        let width = (ui.available_width() - 56.0).min(self.text_size * 56.0).max(1.0);
         if self.view.heights.len() != blocks.len() || self.view.width != width {
             // a guess until a block is drawn: only what is on screen is laid out
             let line = self.text_size * 1.6;
@@ -963,22 +1039,46 @@ impl Viewer {
             self.view.heights = blocks.iter().map(guess).collect();
             self.view.width = width;
         }
-        let gap = 10.0;
         let mut area = ScrollArea::vertical().auto_shrink(false);
+        let mut adjusting = false;
         if let Some(go) = self.view.go.take() {
-            area = area.vertical_scroll_offset((self.view.heights[..go].iter().map(|h| h + gap).sum::<f32>() - 60.0).max(0.0));
+            area = area.vertical_scroll_offset(rich_offset(&self.view.heights, go, RICH_GAP));
+            self.view.rich_fix = 0;
+        } else if self.view.scroll_kind == ScrollKind::Rich && (self.view.scroll_scale - self.text_size).abs() > 0.01 {
+            if let Some(anchor) = self.view.rich_anchor {
+                let next = rich_anchor_offset(&self.view.heights, anchor, self.view.scroll_view.y, RICH_TOP, RICH_GAP);
+                area = area.vertical_scroll_offset(next);
+                // heights are guesses until drawn, so refine for the next frame or two
+                self.view.rich_fix = 2;
+                adjusting = true;
+                ui.ctx().request_repaint();
+            }
+        } else if self.view.scroll_kind == ScrollKind::Rich && self.view.rich_fix > 0 {
+            self.view.rich_fix -= 1;
+            if let Some(anchor) = self.view.rich_anchor {
+                let next = rich_anchor_offset(&self.view.heights, anchor, self.view.scroll_view.y, RICH_TOP, RICH_GAP);
+                if (next - self.view.scroll.y).abs() >= 1.0 {
+                    area = area.vertical_scroll_offset(next);
+                    adjusting = self.view.rich_fix > 0;
+                    if adjusting {
+                        ui.ctx().request_repaint();
+                    }
+                } else {
+                    self.view.rich_fix = 0;
+                }
+            }
         }
-        area.show(ui, |ui| {
+        let out = area.show(ui, |ui| {
             scroll_keys(ui);
             let seen = ui.clip_rect().expand(300.0);
             let left = ((ui.available_width() - width) / 2.0).max(0.0);
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(22.0);
+            ui.add_space(RICH_TOP);
             for (i, block) in blocks.iter().enumerate() {
                 let top = ui.cursor().top();
                 let height = self.view.heights[i];
                 if top + height < seen.top() || top > seen.bottom() {
-                    ui.add_space(height + gap);
+                    ui.add_space(height + RICH_GAP);
                     continue;
                 }
                 let room = Rect::from_min_size(pos2(ui.max_rect().left() + left, top), vec2(width, height));
@@ -987,10 +1087,17 @@ impl Viewer {
                 self.block(&mut inner, block, i, width);
                 let drawn = inner.min_rect().height();
                 self.view.heights[i] = drawn;
-                ui.add_space(drawn + gap);
+                ui.add_space(drawn + RICH_GAP);
             }
             ui.add_space(40.0);
         });
+        self.view.scroll = out.state.offset;
+        self.view.scroll_scale = self.text_size;
+        self.view.scroll_view = out.inner_rect.size();
+        self.view.scroll_kind = ScrollKind::Rich;
+        if !adjusting {
+            self.view.rich_anchor = rich_anchor(&self.view.heights, out.state.offset.y, out.inner_rect.height(), RICH_TOP, RICH_GAP);
+        }
     }
 
     fn spans(&self, spans: &Spans, size: f32, colour: Color32, bold: bool, width: f32) -> LayoutJob {
@@ -1115,14 +1222,22 @@ impl Viewer {
         let gutter = sheet.rows.len().to_string().len() as f32 * unit + 22.0;
         let whole = gutter + widths.iter().sum::<f32>();
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let kind = ScrollKind::Table(self.view.sheet);
         let mut area = ScrollArea::both().id_salt(self.view.sheet).auto_shrink(false);
         if let Some(go) = self.view.go.take() {
+            let go = go.min(sheet.rows.len().saturating_sub(1));
             area = area.vertical_scroll_offset((go as f32 * row - ui.available_height() / 3.0).max(0.0));
+        } else if self.view.scroll_kind == kind
+            && self.view.scroll_scale > 0.0
+            && (self.view.scroll_scale - row).abs() > 0.01
+        {
+            let next = zoom_row_offset(self.view.scroll.y, self.view.scroll_view.y, self.view.scroll_scale, row);
+            area = area.vertical_scroll_offset(next);
         }
         let mut picked = None;
         // a sheet without column names gets letters, in a line of their own
         let letters = usize::from(!sheet.head);
-        area.show_rows(ui, row, sheet.rows.len() + letters, |ui, range| {
+        let out = area.show_rows(ui, row, sheet.rows.len() + letters, |ui, range| {
             scroll_keys(ui);
             ui.set_min_width(whole);
             let seen = ui.clip_rect();
@@ -1182,6 +1297,10 @@ impl Viewer {
             }
             ui.painter().hline(seen.x_range(), rect.bottom(), Stroke::new(1.0_f32, self.theme.line));
         });
+        self.view.scroll = out.state.offset;
+        self.view.scroll_scale = row;
+        self.view.scroll_view = out.inner_rect.size();
+        self.view.scroll_kind = kind;
         if let Some(cell) = picked {
             self.view.cell = cell;
         }
@@ -1300,11 +1419,19 @@ impl Viewer {
         }
         let row = self.text_size * 2.1;
         let mut area = ScrollArea::vertical().auto_shrink(false);
-        if let Some(at) = self.view.go.take().and_then(|go| seen.iter().position(|i| *i == go)) {
-            area = area.vertical_scroll_offset((at as f32 * row - ui.available_height() / 3.0).max(0.0));
+        if let Some(go) = self.view.go.take() {
+            if let Some(at) = seen.iter().position(|i| *i == go) {
+                area = area.vertical_scroll_offset((at as f32 * row - ui.available_height() / 3.0).max(0.0));
+            }
+        } else if self.view.scroll_kind == ScrollKind::Listing
+            && self.view.scroll_scale > 0.0
+            && (self.view.scroll_scale - row).abs() > 0.01
+        {
+            let next = zoom_row_offset(self.view.scroll.y, self.view.scroll_view.y, self.view.scroll_scale, row);
+            area = area.vertical_scroll_offset(next);
         }
         ui.spacing_mut().item_spacing.y = 0.0;
-        area.show_rows(ui, row, seen.len(), |ui, range| {
+        let out = area.show_rows(ui, row, seen.len(), |ui, range| {
             scroll_keys(ui);
             for i in &seen[range] {
                 let e = &entries[*i];
@@ -1340,6 +1467,10 @@ impl Viewer {
                 }
             }
         });
+        self.view.scroll = out.state.offset;
+        self.view.scroll_scale = row;
+        self.view.scroll_view = out.inner_rect.size();
+        self.view.scroll_kind = ScrollKind::Listing;
     }
 
     fn media(&mut self, ui: &mut Ui, m: &media::Media, facts: &[(String, String)], acts: &mut Vec<Act>) {
@@ -1353,9 +1484,6 @@ impl Viewer {
         }
         if std::mem::take(&mut self.play) {
             acts.push(Act::Play(None));
-        }
-        if let Some(trouble) = self.player.as_mut().and_then(Player::update) {
-            self.say(format!("It could not be played: {trouble}"));
         }
         let all = ui.available_rect_before_wrap();
         let still = ctx.input(|i| i.pointer.time_since_last_movement()) > 2.5;
@@ -1595,7 +1723,15 @@ impl Viewer {
         let font = FontId::monospace(self.text_size);
         let row = ui.fonts(|f| f.row_height(&font)) + 3.0;
         ui.spacing_mut().item_spacing.y = 0.0;
-        ScrollArea::both().auto_shrink(false).show_rows(ui, row, b.len().div_ceil(16), |ui, range| {
+        let mut area = ScrollArea::both().auto_shrink(false);
+        if self.view.scroll_kind == ScrollKind::Bytes
+            && self.view.scroll_scale > 0.0
+            && (self.view.scroll_scale - row).abs() > 0.01
+        {
+            let next = zoom_row_offset(self.view.scroll.y, self.view.scroll_view.y, self.view.scroll_scale, row);
+            area = area.vertical_scroll_offset(next);
+        }
+        let out = area.show_rows(ui, row, b.len().div_ceil(16), |ui, range| {
             scroll_keys(ui);
             for r in range {
                 let part = &b[r * 16..(r * 16 + 16).min(b.len())];
@@ -1608,11 +1744,16 @@ impl Viewer {
                 ui.add(Label::new(job).extend());
             }
         });
+        self.view.scroll = out.state.offset;
+        self.view.scroll_scale = row;
+        self.view.scroll_view = out.inner_rect.size();
+        self.view.scroll_kind = ScrollKind::Bytes;
     }
 }
 
 impl eframe::App for Viewer {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.awake.set(false);
         if let (Some(p), Some(gl)) = (self.player.take(), gl) {
             p.close(gl);
         }
@@ -1627,10 +1768,17 @@ impl eframe::App for Viewer {
             }
             if path == self.path {
                 self.loaded = Some(loaded);
+                self.search();
                 self.look_ahead(ctx);
             } else {
                 self.ahead = Some((path, loaded));
             }
+        }
+        for words in self.notice_receive.try_iter().collect::<Vec<_>>() {
+            self.say(words);
+        }
+        if let Some(trouble) = self.player.as_mut().and_then(Player::update) {
+            self.say(format!("It could not be played: {trouble}"));
         }
         let (dropped, focused) = ctx.input(|i| {
             let file = i.raw.dropped_files.iter().find_map(|f| f.path.clone());
@@ -1676,6 +1824,9 @@ impl eframe::App for Viewer {
         for act in acts {
             self.act(ctx, act);
         }
+        let video_playing = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(m)) if m.video)
+            && self.player.as_ref().is_some_and(Player::moving);
+        self.awake.set(video_playing);
     }
 }
 
@@ -1780,6 +1931,95 @@ fn since(ago: Duration) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+fn rich_offset(heights: &[f32], go: usize, gap: f32) -> f32 {
+    let end = go.min(heights.len());
+    (heights[..end].iter().map(|h| h + gap).sum::<f32>() - 60.0).max(0.0)
+}
+
+fn step_hit(hits: &[usize], hit: usize, step: isize) -> Option<(usize, usize)> {
+    if step == 0 || hits.is_empty() {
+        return None;
+    }
+    let next = (hit.min(hits.len() - 1) as isize + step).rem_euclid(hits.len() as isize) as usize;
+    hits.get(next).copied().map(|go| (next, go))
+}
+
+fn zoom_row_offset(offset_y: f32, view_h: f32, old_row: f32, new_row: f32) -> f32 {
+    if old_row <= 0.0 || new_row <= 0.0 {
+        return offset_y.max(0.0);
+    }
+    let mid_row = (offset_y + view_h * 0.5) / old_row;
+    (mid_row * new_row - view_h * 0.5).max(0.0)
+}
+
+fn page_tops(sizes: &[[f32; 2]], zoom: f32, gap: f32) -> Vec<f32> {
+    let mut tops = Vec::with_capacity(sizes.len());
+    let mut y = gap;
+    for s in sizes {
+        tops.push(y);
+        y += s[1] * zoom + gap;
+    }
+    tops
+}
+
+fn zoom_page_offset(offset: Vec2, view: Vec2, sizes: &[[f32; 2]], gap: f32, old_zoom: f32, new_zoom: f32) -> Vec2 {
+    if sizes.is_empty() || old_zoom <= 0.0 || new_zoom <= 0.0 {
+        return offset;
+    }
+    let old_tops = page_tops(sizes, old_zoom, gap);
+    let new_tops = page_tops(sizes, new_zoom, gap);
+    let mid_y = offset.y + view.y * 0.5;
+    let i = old_tops.partition_point(|t| *t <= mid_y).saturating_sub(1);
+    let in_page = mid_y - old_tops[i];
+    let old_h = sizes[i][1] * old_zoom;
+    let new_h = sizes[i][1] * new_zoom;
+    let new_mid_y = if in_page < 0.0 {
+        // top gap does not scale
+        new_tops[i] + in_page
+    } else if in_page <= old_h {
+        let frac = if old_h > 0.0 { in_page / old_h } else { 0.0 };
+        new_tops[i] + frac * new_h
+    } else {
+        // inter-page gap does not scale
+        new_tops[i] + new_h + (in_page - old_h)
+    };
+    let widest = sizes.iter().map(|s| s[0]).fold(1.0, f32::max);
+    let old_space_x = (widest * old_zoom).max(view.x);
+    let new_space_x = (widest * new_zoom).max(view.x);
+    let new_mid_x = new_space_x * 0.5 + (offset.x + view.x * 0.5 - old_space_x * 0.5) * (new_zoom / old_zoom);
+    vec2(
+        (new_mid_x - view.x * 0.5).clamp(0.0, (new_space_x - view.x).max(0.0)),
+        (new_mid_y - view.y * 0.5).max(0.0),
+    )
+}
+
+fn rich_anchor(heights: &[f32], offset_y: f32, view_h: f32, top_pad: f32, gap: f32) -> Option<(usize, f32)> {
+    if heights.is_empty() {
+        return None;
+    }
+    let mid = offset_y + view_h * 0.5;
+    let mut y = top_pad;
+    for (i, &h) in heights.iter().enumerate() {
+        let span = h + gap;
+        if mid < y + span || i + 1 == heights.len() {
+            let frac = if h > 0.0 { ((mid - y) / h).clamp(0.0, 1.0) } else { 0.0 };
+            return Some((i, frac));
+        }
+        y += span;
+    }
+    None
+}
+
+fn rich_anchor_offset(heights: &[f32], anchor: (usize, f32), view_h: f32, top_pad: f32, gap: f32) -> f32 {
+    if heights.is_empty() {
+        return 0.0;
+    }
+    let i = anchor.0.min(heights.len() - 1);
+    let y = top_pad + heights[..i].iter().map(|h| h + gap).sum::<f32>();
+    let mid = y + heights[i] * anchor.1.clamp(0.0, 1.0);
+    (mid - view_h * 0.5).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1788,5 +2028,89 @@ mod tests {
     fn columns_are_named_as_in_a_spreadsheet() {
         let names: Vec<String> = [0, 25, 26, 51, 52, 701, 702].map(column_name).into();
         assert_eq!(names, ["A", "Z", "AA", "AZ", "BA", "ZZ", "AAA"]);
+    }
+
+    #[test]
+    fn rich_offset_clamps_out_of_range_go() {
+        let heights = [40.0, 50.0, 60.0];
+        assert_eq!(rich_offset(&heights, 10, 10.0), rich_offset(&heights, 3, 10.0));
+        assert_eq!(rich_offset(&[], 5, 10.0), 0.0);
+        assert_eq!(rich_offset(&heights, 2, 10.0), 50.0);
+    }
+
+    #[test]
+    fn step_hit_clamps_and_wraps() {
+        assert_eq!(step_hit(&[], 0, 1), None);
+        assert_eq!(step_hit(&[3, 8], 5, 1), Some((0, 3)));
+        assert_eq!(step_hit(&[3, 8, 12], 0, -1), Some((2, 12)));
+        assert_eq!(step_hit(&[3, 8, 12], 2, 1), Some((0, 3)));
+        assert_eq!(step_hit(&[3, 8], 0, 0), None);
+    }
+
+    #[test]
+    fn zoom_row_offset_keeps_middle_row_still() {
+        let view_h = 600.0;
+        let old_row = 20.0;
+        let new_row = 40.0;
+        let old_offset = 1000.0;
+        let new_offset = zoom_row_offset(old_offset, view_h, old_row, new_row);
+        assert_eq!((old_offset + view_h * 0.5) / old_row, (new_offset + view_h * 0.5) / new_row);
+        assert_eq!(zoom_row_offset(new_offset, view_h, new_row, old_row), old_offset);
+        assert_eq!(zoom_row_offset(120.0, view_h, 0.0, new_row), 120.0);
+    }
+
+    #[test]
+    fn zoom_page_offset_keeps_page_100_in_place() {
+        let gap = 14.0;
+        let sizes: Vec<[f32; 2]> = (0..150).map(|i| [600.0, 700.0 + (i % 5) as f32 * 40.0]).collect();
+        let view = vec2(1000.0, 700.0);
+        let old_zoom = 1.0;
+        let new_zoom = 2.0;
+        let old_tops = page_tops(&sizes, old_zoom, gap);
+        let new_tops = page_tops(&sizes, new_zoom, gap);
+        // center page 100 (index 99) at 35% of its height
+        let old_mid_y = old_tops[99] + sizes[99][1] * old_zoom * 0.35;
+        let old_offset = vec2(0.0, old_mid_y - view.y * 0.5);
+        let next = zoom_page_offset(old_offset, view, &sizes, gap, old_zoom, new_zoom);
+        let new_mid_y = next.y + view.y * 0.5;
+        let expected_mid_y = new_tops[99] + sizes[99][1] * new_zoom * 0.35;
+        assert!((new_mid_y - expected_mid_y).abs() < 0.05);
+        // horizontal center stays centered when page grows wider than the window
+        assert!((next.x - (600.0 * new_zoom - view.x) * 0.5).abs() < 0.05);
+        // zooming back restores the original offset
+        let back = zoom_page_offset(next, view, &sizes, gap, new_zoom, old_zoom);
+        assert!((back.y - old_offset.y).abs() < 0.05);
+        assert!((back.x - old_offset.x).abs() < 0.05);
+    }
+
+    #[test]
+    fn zoom_page_offset_preserves_gaps_and_horizontal_spot() {
+        let gap = 14.0;
+        let sizes = [[800.0, 1000.0], [800.0, 1000.0]];
+        let view = vec2(600.0, 500.0);
+        let old_offset = vec2(100.0, 1014.0 + 7.0 - 250.0);
+        let next = zoom_page_offset(old_offset, view, &sizes, gap, 1.0, 2.0);
+        // middle of gap between page 0 and page 1 stays at the middle of that gap
+        assert!((next.y + 250.0 - (2014.0 + 7.0)).abs() < 0.05);
+        // horizontal center point was 400px (dead center of 800px page) -> 800px (dead center of 1600px page)
+        assert!((next.x + 300.0 - 800.0).abs() < 0.05);
+        // off-center horizontal spot (x=300px of 800px page -> 600px of 1600px page)
+        let left_offset = vec2(0.0, 500.0);
+        let next_left = zoom_page_offset(left_offset, view, &sizes, gap, 1.0, 2.0);
+        assert!((next_left.x + 300.0 - 600.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn rich_anchor_round_trips_and_follows_scaled_heights() {
+        let old_h = [100.0, 200.0, 150.0, 80.0];
+        let new_h = [200.0, 400.0, 300.0, 160.0];
+        let view_h = 300.0;
+        let anchor = rich_anchor(&old_h, 250.0, view_h, RICH_TOP, RICH_GAP).unwrap();
+        assert_eq!(anchor.0, 2);
+        let same = rich_anchor_offset(&old_h, anchor, view_h, RICH_TOP, RICH_GAP);
+        assert!((same - 250.0).abs() < 0.01);
+        let scaled = rich_anchor_offset(&new_h, anchor, view_h, RICH_TOP, RICH_GAP);
+        let expected_mid = RICH_TOP + (200.0 + RICH_GAP) + (400.0 + RICH_GAP) + 300.0 * anchor.1;
+        assert!((scaled + view_h * 0.5 - expected_mid).abs() < 0.01);
     }
 }

@@ -1,7 +1,9 @@
 //! Toren Viewer: opens almost any file, read-only, in one window.
 
 mod app;
+mod apps;
 mod archive;
+mod awake;
 mod doc;
 mod html;
 mod markdown;
