@@ -63,6 +63,10 @@ fn main() -> eframe::Result<()> {
             .with_app_id("org.toren.viewer")
             .with_inner_size([1040.0, 760.0])
             .with_min_inner_size([420.0, 320.0]),
+        // With vsync on, a hidden window waits inside a draw for a frame that the
+        // desktop sends only to visible ones. Until then it answers nothing, and the
+        // desktop reports it as not responding. `update` keeps the frame rate down.
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native(

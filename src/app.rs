@@ -124,7 +124,11 @@ impl View {
     }
 }
 
+/// The shortest time between two frames, as there is no vsync to wait for.
+const FRAME: Duration = Duration::from_millis(6);
+
 pub struct Viewer {
+    last_frame: Instant,
     theme: Theme,
     icons: bool,
     path: PathBuf,
@@ -172,6 +176,7 @@ impl Viewer {
         theme.apply(&cc.egui_ctx);
         let (send, receive) = channel();
         let mut me = Self {
+            last_frame: Instant::now(),
             theme,
             icons: theme::has_icons(),
             path: PathBuf::new(),
@@ -1614,6 +1619,8 @@ impl eframe::App for Viewer {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        std::thread::sleep(FRAME.saturating_sub(self.last_frame.elapsed()));
+        self.last_frame = Instant::now();
         for (generation, path, loaded) in self.receive.try_iter().collect::<Vec<_>>() {
             if generation != self.generation {
                 continue;
