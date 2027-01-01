@@ -42,28 +42,28 @@ Documents are shown as readable text with their headings, tables and pictures, n
 | ← → | Previous or next file in the folder |
 | ↑ ↓ Page Up Page Down Home End | Scroll |
 | + − 0 1 | Larger, smaller, fit, actual size |
-| Ctrl+F | Find |
+| Ctrl+F or / | Find |
 | R S P | Rotate, slideshow, play or pause |
 | Ctrl+Page Up, Ctrl+Page Down | Previous or next sheet |
-| U | Source of Markdown and HTML |
+| U | Source of Markdown, HTML and Jupyter notebooks |
 | I B | Details; files, pages and contents at the side |
-| F | Full screen |
+| F or F11 | Full screen |
 | Ctrl+K, Ctrl+Shift+C | Copy the content, copy the path |
 | Ctrl+C | Copy the selected words of a PDF |
 | M | Mark and sign a PDF; Ctrl+Z undoes, Ctrl+S saves the copy |
 | T | Read the words in a picture or a scan |
 | G | The folder as small pictures |
-| C | Crop a picture; Enter saves the copy |
+| C | Crop a picture; Enter or Ctrl+S saves the copy |
 | Ctrl+S | Save a turned picture as a copy |
 | Ctrl+E | Extract an archive |
 | Ctrl+P | Print |
 | F2, Delete | Rename, move to the trash |
-| Backspace | From a file in an archive back to the archive |
+| Backspace | From a file in an archive back to the archive, or from a file back to the grid |
 | Enter | Open in another app |
-| Space, Esc | Close |
+| Space, Esc, Q, Ctrl+W, Ctrl+Q | Close |
 | Ctrl+← Ctrl+→ | Previous or next file, also while something plays |
 
-Video and sound: Space plays and pauses, ← → jump 5 seconds, ↑ ↓ change the volume, M mutes.
+Video and sound: Space or P plays and pauses, ← → jump 5 seconds, ↑ ↓ change the volume, M mutes.
 `toren-viewer --play FILE` starts at once.
 
 ## Build
