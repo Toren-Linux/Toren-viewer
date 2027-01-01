@@ -54,9 +54,31 @@ pub struct Answer<T> {
     pub what: Option<T>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    Web(String),
+    /// A page, and the points from its top.
+    Page(usize, f32),
+}
+
+impl std::fmt::Display for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Link::Web(to) => f.write_str(to),
+            Link::Page(page, _) => write!(f, "Page {}", page + 1),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Written {
+    pub letters: Vec<Letter>,
+    pub links: Vec<(Rect, Link)>,
+}
+
 pub struct Words {
     ask: Sender<Ask>,
-    pub ready: Receiver<Answer<Vec<Letter>>>,
+    pub ready: Receiver<Answer<Written>>,
 }
 
 impl Words {
@@ -71,6 +93,10 @@ pub struct Pages {
     pub contents: Vec<Chapter>,
     /// Comics have none.
     pub words: Option<Words>,
+    /// Reads the words in the picture of a page, for scans.
+    pub scan: Option<Words>,
+    /// From the page as it is shown to the PDF's own measure.
+    pub spaces: Vec<[f64; 6]>,
     ask: Sender<Ask>,
     pub ready: Receiver<Answer<ColorImage>>,
 }
@@ -121,7 +147,8 @@ pub fn pdf(path: &Path, password: &str) -> Result<Loaded> {
     let contents = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contents(&pdf))).unwrap_or_default();
     let (ask, asked) = channel();
     let (done, ready) = channel();
-    let own = pdf.clone();
+    let spaces = pdf.pages().iter().map(|p| p.initial_transform(true).to_kurbo().inverse().as_coeffs()).collect();
+    let (own, scanned) = (pdf.clone(), pdf.clone());
     std::thread::spawn(move || {
         let cache = RenderCache::new();
         let settings = InterpreterSettings::default();
@@ -140,10 +167,42 @@ pub fn pdf(path: &Path, password: &str) -> Result<Loaded> {
     let (done, words_ready) = channel();
     std::thread::spawn(move || {
         let cache = InterpreterCache::new();
-        serve(asked, done, |i, _| letters(&pdf, i, &cache));
+        let places = Places::new(&pdf);
+        serve(asked, done, |i, _| Some(Written { letters: letters(&pdf, i, &cache)?, links: links(&pdf, i, &places) }));
     });
     let words = Some(Words { ask: ask_words, ready: words_ready });
-    Ok(Loaded::new(Doc::Pages(Pages { sizes, contents, words, ask, ready })).fact("Pages", count))
+    let (ask_scan, asked) = channel();
+    let (done, scan_ready) = channel();
+    std::thread::spawn(move || {
+        serve(asked, done, |i, _| {
+            let page = scanned.pages().get(i)?;
+            let (w, h) = page.render_dimensions();
+            // about 200 dots an inch
+            let scale = (200.0_f32 / 72.0).min(4400.0 / w.max(h));
+            let look = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
+            // a cache of its own for each page: the pictures of a long scan are large
+            let map = render(page, &RenderCache::new(), &InterpreterSettings::default(), &RenderSettings::default(), &look);
+            let image = image::RgbaImage::from_raw(map.width() as u32, map.height() as u32, map.data_as_u8_slice().to_vec())?;
+            let mut letters = crate::ocr::read(&image.into()).ok()?;
+            for l in &mut letters {
+                l.rect = l.rect / scale;
+            }
+            Some(Written { letters, links: Vec::new() })
+        });
+    });
+    let scan = Some(Words { ask: ask_scan, ready: scan_ready });
+    Ok(Loaded::new(Doc::Pages(Pages { sizes, contents, words, scan, spaces, ask, ready })).fact("Pages", count))
+}
+
+/// The first page, for the grid.
+pub fn cover(path: &Path, side: f32) -> Option<ColorImage> {
+    let pdf = Pdf::new(Arc::new(doc::read(path).ok()?)).ok()?;
+    let page = pdf.pages().first()?;
+    let (w, h) = page.render_dimensions();
+    let scale = side / w.max(h).max(1.0);
+    let look = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
+    let map = render(page, &RenderCache::new(), &InterpreterSettings::default(), &RenderSettings::default(), &look);
+    Some(ColorImage::from_rgba_premultiplied([map.width() as usize, map.height() as usize], map.data_as_u8_slice()))
 }
 
 pub fn comic(path: &Path) -> Result<Loaded> {
@@ -172,7 +231,7 @@ pub fn comic(path: &Path) -> Result<Loaded> {
             picture::within(&office::member(&mut zip, names.get(i)?).ok()?, most)
         });
     });
-    Ok(Loaded::new(Doc::Pages(Pages { sizes, contents: Vec::new(), words: None, ask, ready })).fact("Pages", count))
+    Ok(Loaded::new(Doc::Pages(Pages { sizes, contents: Vec::new(), words: None, scan: None, spaces: Vec::new(), ask, ready })).fact("Pages", count))
 }
 
 /// Collects the letters that drawing a page would show.
@@ -331,37 +390,101 @@ fn named<'a>(node: &Dict<'a>, depth: usize, out: &mut HashMap<Vec<u8>, Object<'a
     }
 }
 
-fn contents(pdf: &Pdf) -> Vec<Chapter> {
-    const MOST: usize = 5000;
-    let xref = pdf.xref();
-    let Some(root) = xref.get::<Dict<'_>>(xref.root_id()) else { return Vec::new() };
-    let Some(top) = root.get::<Dict<'_>>("Outlines") else { return Vec::new() };
-    let pages: HashMap<(u32, i32), usize> =
-        pdf.pages().iter().enumerate().filter_map(|(i, p)| p.raw().obj_id().map(|id| ((id.obj_number, id.gen_number), i))).collect();
-    let mut names = HashMap::new();
-    if let Some(tree) = root.get::<Dict<'_>>("Names").and_then(|n| n.get::<Dict<'_>>("Dests")) {
-        named(&tree, 0, &mut names);
+/// Finds the page a link or a chapter leads to.
+struct Places<'a> {
+    pdf: &'a Pdf,
+    pages: HashMap<(u32, i32), usize>,
+    names: HashMap<Vec<u8>, Object<'a>>,
+    old: Option<Dict<'a>>,
+}
+
+impl<'a> Places<'a> {
+    fn new(pdf: &'a Pdf) -> Self {
+        let id = |(i, p): (usize, &hayro::hayro_syntax::page::Page<'_>)| p.raw().obj_id().map(|id| ((id.obj_number, id.gen_number), i));
+        let pages = pdf.pages().iter().enumerate().filter_map(id).collect();
+        let root = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id());
+        let mut names = HashMap::new();
+        if let Some(tree) = root.as_ref().and_then(|r| r.get::<Dict<'_>>("Names")?.get::<Dict<'_>>("Dests")) {
+            named(&tree, 0, &mut names);
+        }
+        Self { pdf, pages, names, old: root.and_then(|r| r.get::<Dict<'_>>("Dests")) }
     }
-    let old = root.get::<Dict<'_>>("Dests");
-    let page_of = |place: Object<'_>| -> Option<usize> {
+
+    /// The page, and the points from its top.
+    fn find(&self, place: Object<'a>) -> Option<(usize, f32)> {
         let mut place = place;
         for _ in 0..4 {
             place = match place {
                 Object::Array(a) => {
-                    let first = a.raw_iter().next()?;
-                    return match first.as_obj_ref() {
-                        Some(ObjRef { obj_number, gen_number }) => pages.get(&(obj_number, gen_number)).copied(),
-                        None => a.iter::<i32>().next().and_then(|n| usize::try_from(n).ok()).filter(|n| *n < pdf.pages().len()),
+                    let page = match a.raw_iter().next()?.as_obj_ref() {
+                        Some(ObjRef { obj_number, gen_number }) => *self.pages.get(&(obj_number, gen_number))?,
+                        None => a.iter::<i32>().next().and_then(|n| usize::try_from(n).ok())?,
                     };
+                    return Some((page, self.top(page, &a).unwrap_or(0.0))).filter(|p| p.0 < self.pdf.pages().len());
                 }
                 Object::Dict(d) => d.get::<Object<'_>>("D")?,
-                Object::String(s) => names.get(s.as_bytes())?.clone(),
-                Object::Name(n) => old.as_ref()?.get::<Object<'_>>(n)?,
+                Object::String(s) => self.names.get(s.as_bytes())?.clone(),
+                Object::Name(n) => self.old.as_ref()?.get::<Object<'_>>(n)?,
                 _ => return None,
             };
         }
         None
-    };
+    }
+
+    fn top(&self, page: usize, place: &Array<'a>) -> Option<f32> {
+        let parts: Vec<Object<'_>> = place.iter::<Object<'_>>().collect();
+        let Object::Name(how) = parts.get(1)? else { return None };
+        let number = |i: usize| parts.get(i).cloned().and_then(Object::into_f32).map(f64::from);
+        let at = match how.as_str() {
+            "XYZ" => (number(2).unwrap_or(0.0), number(3)?),
+            "FitH" | "FitBH" => (0.0, number(2)?),
+            _ => return None,
+        };
+        let page = self.pdf.pages().get(page)?;
+        let shown = page.initial_transform(true).to_kurbo() * kurbo::Point::from(at);
+        // a little room above it
+        Some((shown.y as f32 - 12.0).clamp(0.0, page.render_dimensions().1))
+    }
+
+    /// What a chapter or a link does when it is clicked.
+    fn target(&self, item: &Dict<'a>) -> Option<Link> {
+        if let Some(to) = item.get::<Object<'_>>("Dest") {
+            return self.find(to).map(|(p, y)| Link::Page(p, y));
+        }
+        let action = item.get::<Dict<'_>>("A")?;
+        match action.get::<Name<'_>>("S")?.as_str() {
+            "GoTo" => self.find(action.get::<Object<'_>>("D")?).map(|(p, y)| Link::Page(p, y)),
+            "URI" => {
+                let to = title_of(action.get::<PdfString<'_>>("URI")?.as_bytes());
+                let to = if to.starts_with("www.") { format!("https://{to}") } else { to };
+                // nothing that could start a program or read a file
+                let safe = ["http://", "https://", "mailto:"].iter().any(|s| to.to_lowercase().starts_with(s));
+                safe.then_some(Link::Web(to))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn links<'a>(pdf: &'a Pdf, page: usize, places: &Places<'a>) -> Vec<(Rect, Link)> {
+    let Some(page) = pdf.pages().get(page) else { return Vec::new() };
+    let place = page.initial_transform(true).to_kurbo();
+    let all = page.raw().get::<Array<'_>>("Annots").into_iter().flat_map(|a| a.iter::<Dict<'_>>()).take(5000);
+    all.filter(|a| a.get::<Name<'_>>("Subtype").is_some_and(|s| s.as_str() == "Link"))
+        .filter_map(|a| {
+            let r = a.get::<hayro::hayro_syntax::object::Rect>("Rect")?;
+            let r = place.transform_rect_bbox(kurbo::Rect::new(r.x0, r.y0, r.x1, r.y1));
+            let rect = Rect::from_min_max(pos2(r.x0 as f32, r.y0 as f32), pos2(r.x1 as f32, r.y1 as f32));
+            Some((rect, places.target(&a)?))
+        })
+        .collect()
+}
+
+fn contents(pdf: &Pdf) -> Vec<Chapter> {
+    const MOST: usize = 5000;
+    let root = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id());
+    let Some(top) = root.and_then(|r| r.get::<Dict<'_>>("Outlines")) else { return Vec::new() };
+    let places = Places::new(pdf);
     let mut out = Vec::new();
     let mut steps = 0;
     let mut waiting: Vec<(usize, Dict<'_>)> = top.get::<Dict<'_>>("First").map(|d| (0, d)).into_iter().collect();
@@ -370,10 +493,8 @@ fn contents(pdf: &Pdf) -> Vec<Chapter> {
         if steps > MOST {
             break;
         }
-        let action = || item.get::<Dict<'_>>("A").filter(|a| a.get::<Name<'_>>("S").is_some_and(|s| s.as_str() == "GoTo"));
-        let place = item.get::<Object<'_>>("Dest").or_else(|| action()?.get::<Object<'_>>("D"));
         let title = item.get::<PdfString<'_>>("Title").map(|t| title_of(t.as_bytes())).unwrap_or_default();
-        if let Some(page) = place.and_then(page_of).filter(|_| !title.is_empty()) {
+        if let Some(Link::Page(page, _)) = places.target(&item).filter(|_| !title.is_empty()) {
             out.push(Chapter { depth, title, page });
         }
         waiting.extend(item.get::<Dict<'_>>("Next").map(|d| (depth, d)));
@@ -432,7 +553,7 @@ mod tests {
         let Doc::Pages(p) = pdf(&path, "toren").unwrap().doc else { panic!("still locked") };
         let words = p.words.unwrap();
         words.request(2, &Context::default());
-        let letters = words.ready.recv().unwrap().what.unwrap();
+        let letters = words.ready.recv().unwrap().what.unwrap().letters;
         assert_eq!(plain(&letters), "Page 3\nSome words to find.");
         assert_eq!(p.contents[1].title, "The end");
         // the place of the words, from the top of the page

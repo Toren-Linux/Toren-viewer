@@ -25,6 +25,10 @@ Documents are shown as readable text with their headings, tables and pictures, n
 ## What it can do with them
 
 - **PDF**: find, select and copy words; previews of the pages and the table of contents at the side; asks for the password of a locked file.
+- **Mark a PDF**: highlight words, draw, write a note, or sign with a drawn signature, and save it as a copy. The marks are ordinary PDF notes. The signature is a drawing, not a digital certificate.
+- **Links** in a PDF open in the browser, or go to their page.
+- **Read words in pictures and scans** with Tesseract (`tesseract-ocr`), to select, copy and find them. It runs on this computer.
+- **Folders** as a list or as small pictures.
 - **Archives**: open a file inside without unpacking the rest, or extract everything to a new folder (with bsdtar).
 - **Pictures**: crop and turn into a copy, set as wallpaper (on Toren), and the camera, lens, time and place of a photo in the details.
 - **Any file**: rename, or move to the trash (with gio).
@@ -46,6 +50,9 @@ Documents are shown as readable text with their headings, tables and pictures, n
 | F | Full screen |
 | Ctrl+K, Ctrl+Shift+C | Copy the content, copy the path |
 | Ctrl+C | Copy the selected words of a PDF |
+| M | Mark and sign a PDF; Ctrl+Z undoes, Ctrl+S saves the copy |
+| T | Read the words in a picture or a scan |
+| G | The folder as small pictures |
 | C | Crop a picture; Enter saves the copy |
 | Ctrl+S | Save a turned picture as a copy |
 | Ctrl+E | Extract an archive |

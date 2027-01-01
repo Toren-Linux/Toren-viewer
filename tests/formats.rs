@@ -23,7 +23,7 @@ const EXPECT: &[(&str, &str, &str)] = &[
     ("talk.pptx", "document", ""),
     ("book.ipynb", "document", ""),
     ("story.epub", "document", "A Story"),
-    ("paper.pdf", "pages", "595x842; words: Page 1 Some words to find.; contents: Start p1, -The end p12"),
+    ("paper.pdf", "pages", "595x842; words: Page 1 Some words to find.; links: https://example.org/, Page 12; contents: Start p1, -The end p12"),
     ("locked.pdf", "locked", ""),
     ("strip.cbz", "pages", "Pages: 3; first page"),
     ("things.zip", "listing", "Files: 3"),

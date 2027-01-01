@@ -92,6 +92,16 @@ pub fn drawn(path: &Path, ext: &str) -> Result<DynamicImage> {
     Ok(image::RgbaImage::from_raw(w as u32, h as u32, bytes).context("it has no size")?.into())
 }
 
+/// For the grid: no side longer than `side`.
+pub fn small(path: &Path, ext: &str, side: u32) -> Result<ColorImage> {
+    let bytes = doc::read(path)?;
+    if matches!(ext, "svg" | "svgz") {
+        return Ok(svg(&bytes, side as f32)?.0);
+    }
+    let image = still(&bytes, ext)?.0;
+    Ok(to_color(if image.width().max(image.height()) > side { image.thumbnail(side, side) } else { image }))
+}
+
 /// What the camera wrote down.
 fn photo(bytes: &[u8]) -> Vec<(&'static str, String)> {
     use exif::{In, Tag, Value};

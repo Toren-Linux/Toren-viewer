@@ -25,9 +25,12 @@ use crate::{apps, files, media, office, pages, picture, places};
 
 mod crop;
 mod dialogs;
+mod grid;
+mod marking;
 mod pdf;
 
 use dialogs::{Dialog, News};
+use marking::Marking;
 
 mod ico {
     pub const LIST: &str = "\u{f114}";
@@ -69,6 +72,13 @@ mod ico {
     pub const WALLPAPER: &str = "\u{e1bc}";
     pub const PRINT: &str = "\u{e8ad}";
     pub const EXTRACT: &str = "\u{e169}";
+    pub const GRID: &str = "\u{e9b0}";
+    pub const SCAN: &str = "\u{e5fa}";
+    pub const HIGHLIGHT: &str = "\u{e6d1}";
+    pub const PEN: &str = "\u{e746}";
+    pub const NOTES: &str = "\u{e262}";
+    pub const SIGN: &str = "\u{f82e}";
+    pub const UNDO: &str = "\u{e166}";
     pub const LOCK: &str = "\u{e897}";
 }
 
@@ -148,6 +158,16 @@ struct View {
     words_asked: HashSet<usize>,
     found: Vec<(usize, usize, usize)>,
     pick: Option<[(usize, usize); 2]>,
+    links: HashMap<usize, Vec<(Rect, pages::Link)>>,
+    /// Read the pages that are only pictures; the ones asked for, and done.
+    scan: bool,
+    scans_asked: HashSet<usize>,
+    scanned: HashSet<usize>,
+    /// A picture's words were read, and a drag chooses them.
+    reading: bool,
+    marking: Option<Marking>,
+    /// Not saved yet.
+    marks: Vec<crate::marks::Mark>,
     copy_all: bool,
     /// Go to a page, and to these points on it.
     jump: Option<(usize, f32)>,
@@ -209,6 +229,13 @@ impl View {
             words_asked: HashSet::new(),
             found: Vec::new(),
             pick: None,
+            links: HashMap::new(),
+            scan: false,
+            scans_asked: HashSet::new(),
+            scanned: HashSet::new(),
+            reading: false,
+            marking: None,
+            marks: Vec::new(),
             copy_all: false,
             jump: None,
             place: 0.0,
@@ -254,6 +281,13 @@ pub struct Viewer {
     back: Vec<Back>,
     side: Side,
     can_wallpaper: bool,
+    can_read: bool,
+    /// Folders are shown as small pictures.
+    grid: bool,
+    /// The file the grid was opened from.
+    grid_from: Option<PathBuf>,
+    thumbs: Option<crate::thumbs::Thumbs>,
+    small: HashMap<PathBuf, Option<TextureHandle>>,
     /// The next picture, read before it is asked for.
     ahead: Option<(PathBuf, Loaded)>,
     list: bool,
@@ -293,6 +327,13 @@ enum Act {
     Print,
     Crop,
     SaveCopy,
+    /// Open or close the tools that mark a PDF.
+    Mark,
+    /// Close them and drop the marks.
+    Unmark,
+    Undo,
+    ReadWords,
+    Grid,
 }
 
 impl Viewer {
@@ -323,6 +364,11 @@ impl Viewer {
             back: Vec::new(),
             side: Side::Files,
             can_wallpaper: files::installed("toren-wallpaper"),
+            can_read: crate::ocr::installed(),
+            grid: false,
+            grid_from: None,
+            thumbs: None,
+            small: HashMap::new(),
             ahead: None,
             list: false,
             info: false,
@@ -446,6 +492,10 @@ impl Viewer {
     }
 
     fn act(&mut self, ctx: &egui::Context, act: Act) {
+        if !self.view.marks.is_empty() && matches!(act, Act::Open(_) | Act::Step(_) | Act::Back | Act::Grid) {
+            self.dialog = Some(Dialog::Leave(Some(Box::new(act))));
+            return;
+        }
         match act {
             Act::Open(p) => self.open(ctx, p),
             Act::Step(n) => {
@@ -470,6 +520,9 @@ impl Viewer {
             }
             Act::Turn => {
                 self.view.turns = (self.view.turns + 1) % 4;
+                if self.view.reading {
+                    self.end_reading();
+                }
                 // the frame turns with the picture
                 let turned = |r: Rect| Rect::from_min_max(pos2(1.0 - r.max.y, r.min.x), pos2(1.0 - r.min.y, r.max.x));
                 self.view.crop = self.view.crop.map(turned);
@@ -481,7 +534,7 @@ impl Viewer {
             Act::Default => self.open_other(ctx),
             Act::Folder => {
                 if let Some(folder) = self.path.parent().map(Path::to_path_buf) {
-                    self.start("xdg-open", folder);
+                    self.start("xdg-open", &folder);
                 }
             }
             Act::Play(from) => self.play(ctx, from),
@@ -545,8 +598,8 @@ impl Viewer {
         });
     }
 
-    fn start(&mut self, program: &str, path: PathBuf) {
-        // the path is absolute, so it cannot be taken for an option
+    /// With an absolute path or an address, which cannot be taken for an option.
+    fn start(&mut self, program: &str, path: impl AsRef<OsStr>) {
         let child = Command::new(program).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         match child {
             Ok(mut child) => {
@@ -621,7 +674,10 @@ impl Viewer {
             (none, Key::F2, Act::Rename),
             (none, Key::Delete, Act::Trash),
             (none, Key::C, Act::Crop),
-            (none, Key::Backspace, Act::Back),
+            (none, Key::G, Act::Grid),
+            (none, Key::T, Act::ReadWords),
+            (command, Key::Z, Act::Undo),
+            (none, Key::Backspace, if self.back.is_empty() && self.grid && self.path.is_file() { Act::Grid } else { Act::Back }),
         ] {
             if hit(m, key) {
                 self.act(ctx, act);
@@ -643,6 +699,10 @@ impl Viewer {
         if hit(none, Key::Escape) {
             if self.view.find.is_some() {
                 self.end_find();
+            } else if self.view.reading {
+                self.end_reading();
+            } else if self.view.marking.is_some() && self.view.marks.is_empty() {
+                self.view.marking = None;
             } else if self.full {
                 self.act(ctx, Act::Full);
             } else if !self.back.is_empty() {
@@ -652,6 +712,9 @@ impl Viewer {
             }
         }
         let media = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Media(_)));
+        if !media && hit(none, Key::M) {
+            self.act(ctx, Act::Mark);
+        }
         if media && (hit(none, Key::Space) || hit(none, Key::P)) {
             self.act(ctx, Act::Play(None));
         }
@@ -792,6 +855,9 @@ impl Viewer {
                 if !self.back.is_empty() && self.button(ui, ico::BACK, "Back", "Back to the archive  (Backspace)", false) {
                     acts.push(Act::Back);
                 }
+                if self.grid && self.own_file() && self.button(ui, ico::GRID, "Grid", "Back to the small pictures  (Backspace)", false) {
+                    acts.push(Act::Grid);
+                }
                 if self.siblings.len() > 1 {
                     if self.button(ui, ico::PREV, "<", "Previous file  (←)", false) {
                         acts.push(Act::Step(-1));
@@ -825,6 +891,9 @@ impl Viewer {
         // a small window keeps the main ones; the rest have keys, or are in the menu
         let narrow = ui.ctx().screen_rect().width() < 620.0;
         self.menu(ui, narrow, acts);
+        if self.path.is_dir() && self.button(ui, ico::GRID, "Grid", "Small pictures  (G)", self.grid) {
+            acts.push(Act::Grid);
+        }
         if self.button(ui, ico::INFO, "Info", "Details  (I)", self.info) {
             self.info = !self.info;
         }
@@ -927,6 +996,13 @@ impl Viewer {
                     (n, _) => format!("{} of {n}", self.view.hit.min(n - 1) + 1),
                 };
                 ui.label(RichText::new(said).color(self.theme.dim));
+                if !reading && self.view.find.is_some() && self.is_scan() && !self.view.scan && ui.button("Read the words in this scan").clicked() {
+                    self.view.scan = true;
+                    if !self.can_read {
+                        self.view.scan = false;
+                        self.say("Install tesseract-ocr to read the words in pictures");
+                    }
+                }
             });
         });
     }
@@ -1060,7 +1136,9 @@ impl Viewer {
         }
         let note = self.loaded.as_ref().and_then(|l| l.note.clone());
         let message = self.message.as_ref().filter(|m| m.1.elapsed() < Duration::from_secs(3)).map(|m| m.0.clone());
-        let message = self.busy.clone().or(message);
+        let (asked, read) = (self.view.scans_asked.len(), self.view.scanned.len());
+        let scan = (read < asked).then(|| format!("Reading the words: {read} of {asked} pages"));
+        let message = self.busy.clone().or(message).or(scan);
         let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::symmetric(14, 5));
         egui::TopBottomPanel::bottom("bottom").frame(frame).show_separator_line(false).show(ctx, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1095,6 +1173,7 @@ impl Viewer {
             Doc::Rich { source: Some(t), .. } if self.view.source => self.text(ui, t),
             Doc::Rich { blocks, .. } => self.rich(ui, blocks),
             Doc::Tables(s) => self.tables(ui, s),
+            Doc::Listing(l) if self.grid && self.path.is_dir() => self.photo_grid(ui, l, acts),
             Doc::Listing(l) => self.listing(ui, l, acts),
             Doc::Media(m) => self.media(ui, m, &loaded.facts, acts),
             Doc::Mesh(m) => self.mesh(ui, m),
@@ -1106,7 +1185,10 @@ impl Viewer {
 
     /// A wheel that zooms around the pointer, a drag that moves.
     fn hold(&mut self, ui: &Ui, response: &egui::Response, middle: Pos2, now: f32) {
-        self.view.pan += response.drag_delta();
+        // the drag chooses words where they were read
+        if !self.view.reading {
+            self.view.pan += response.drag_delta();
+        }
         if let Some(at) = response.hover_pos() {
             let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let by = (wheel * 0.004).exp() * pinch;
@@ -1117,7 +1199,7 @@ impl Viewer {
                 self.view.zoom = zoom;
             }
         }
-        if response.double_clicked() {
+        if response.double_clicked() && !self.view.reading {
             self.view.zoom = if self.view.zoom == 0.0 { 1.0 } else { 0.0 };
             self.view.pan = Vec2::ZERO;
         }
@@ -1171,6 +1253,10 @@ impl Viewer {
         mesh.indices = vec![0, 1, 2, 0, 2, 3];
         ui.painter_at(rect).add(mesh);
         self.crop_frame(ui, &response, place);
+        if self.view.reading {
+            self.marks(&ui.new_child(egui::UiBuilder::new().max_rect(rect)), 0, place, zoom);
+            self.choose(ui, &response, &[(0, place)], zoom);
+        }
     }
 
     fn pages(&mut self, ui: &mut Ui, p: &crate::pages::Pages) {
@@ -1217,7 +1303,7 @@ impl Viewer {
             area = area.vertical_scroll_offset((tops[page] + points * zoom - if points == 0.0 { GAP } else { 0.0 }).max(0.0));
         }
         // a finger scrolls, a mouse chooses words
-        let touch = ui.input(|i| i.any_touches());
+        let touch = ui.input(|i| i.any_touches()) && self.view.marking.is_none();
         let mut places = Vec::new();
         let mut seen_size = self.view.scroll_view;
         let out = area.show_viewport(ui, |ui, seen| {
@@ -1242,10 +1328,15 @@ impl Viewer {
                     ui.painter().image(t.id(), place, uv, Color32::WHITE);
                 }
                 self.marks(ui, i, place, zoom);
+                self.show_marks(ui, i, place, zoom);
                 places.push((i, place));
                 keep.insert(i);
             }
-            self.choose(ui, &response, &places, zoom);
+            if self.view.marking.is_none() || self.highlighting() {
+                self.choose(ui, &response, &places, zoom);
+            } else {
+                self.mark_pages(ui, &response, &places, zoom);
+            }
             keep.insert(first.saturating_sub(1));
             keep.extend(keep.iter().max().map(|l| (l + 1).min(tops.len() - 1)));
         });
@@ -2103,7 +2194,11 @@ impl eframe::App for Viewer {
             self.theme.apply(ctx);
         }
         if let Some(path) = dropped {
-            self.open(ctx, path);
+            self.act(ctx, Act::Open(path));
+        }
+        if !self.view.marks.is_empty() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::Leave(None));
         }
         // not while the picture is worked on
         if let Some(since) = self.show.filter(|_| self.view.crop.is_none() && self.dialog.is_none()) {
@@ -2132,6 +2227,7 @@ impl eframe::App for Viewer {
             }
         }
         self.crop_bar(ctx, &mut acts);
+        self.mark_bar(ctx, &mut acts);
         if self.info {
             self.details(ctx, &mut acts);
         }

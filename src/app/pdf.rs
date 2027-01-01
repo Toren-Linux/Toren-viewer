@@ -10,9 +10,14 @@ const UNDER: f32 = 28.0;
 impl Viewer {
     /// Takes in the words that were read, and finds the query in them.
     pub(super) fn words(&mut self, ctx: &egui::Context, p: &Pages) {
-        let Some(words) = &p.words else { return };
-        for answer in words.ready.try_iter() {
-            let letters = answer.what.unwrap_or_default();
+        let scanned = p.scan.iter().flat_map(|s| s.ready.try_iter()).map(|a| (a, true));
+        for (answer, scan) in p.words.iter().flat_map(|w| w.ready.try_iter()).map(|a| (a, false)).chain(scanned) {
+            let pages::Written { letters, links } = answer.what.unwrap_or_default();
+            if scan {
+                self.view.scanned.insert(answer.page);
+            } else {
+                self.view.links.insert(answer.page, links);
+            }
             if let Some(query) = self.view.find.as_deref().filter(|q| !q.is_empty()) {
                 let new = pages::find(&letters, query).into_iter().map(|(from, to)| (answer.page, from, to));
                 let at = self.view.found.partition_point(|f| f.0 < answer.page);
@@ -29,16 +34,73 @@ impl Viewer {
             }
             self.view.words.insert(answer.page, letters);
         }
+        self.read_scans(ctx, p);
         if self.view.copy_all && self.view.words.len() == p.sizes.len() {
             self.view.copy_all = false;
             let all: Vec<String> = (0..p.sizes.len()).filter_map(|i| self.view.words.get(&i)).map(|l| pages::plain(l)).collect();
             let all = all.join("\n\n");
             if all.trim().is_empty() {
-                return self.say("This file holds pictures of its pages, not their words");
+                return self.say("This is a scan: choose Read the words in the menu first");
             }
             ctx.copy_text(all);
             self.say("Copied");
         }
+    }
+
+    /// Pages without words are pictures of pages.
+    pub(super) fn is_scan(&self) -> bool {
+        !self.view.words.is_empty() && self.view.words.values().all(|l| l.iter().all(|l| l.c.is_whitespace()))
+    }
+
+    /// Asks for the pictures of pages to be read, the page on screen first.
+    fn read_scans(&mut self, ctx: &egui::Context, p: &Pages) {
+        let Some(scan) = p.scan.as_ref().filter(|_| self.view.scan) else { return };
+        let bare = |(i, l): (&usize, &Vec<Letter>)| (l.is_empty() && !self.view.scans_asked.contains(i)).then_some(*i);
+        let mut list: Vec<usize> = self.view.words.iter().filter_map(bare).collect();
+        list.sort_by_key(|i| std::cmp::Reverse(i.abs_diff(self.view.page)));
+        for i in list {
+            self.view.scans_asked.insert(i);
+            scan.request(i, ctx);
+        }
+    }
+
+    /// The words in the picture, or in every page that is only a picture.
+    pub(super) fn read_words(&mut self, ctx: &egui::Context) {
+        if !self.can_read {
+            return self.say("Install tesseract-ocr to read the words in pictures");
+        }
+        let Some(loaded) = self.loaded.take() else { return };
+        match &loaded.doc {
+            Doc::Pages(p) if p.scan.is_some() => {
+                self.view.scan = true;
+                self.all_words(ctx, p);
+            }
+            Doc::Picture(p) if !p.ink => {
+                if self.view.reading {
+                    self.end_reading();
+                } else {
+                    let [w, h] = p.frames[self.view.frame].0.size;
+                    let bytes = p.frames[self.view.frame].0.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                    let (turns, generation, points) = (self.view.turns, self.generation, ctx.pixels_per_point());
+                    self.work(ctx, "Reading the words…", move || {
+                        let image = image::RgbaImage::from_raw(w as u32, h as u32, bytes).unwrap_or_default();
+                        let mut letters = crate::ocr::read(&files::cut(image.into(), turns, None))?;
+                        for l in &mut letters {
+                            l.rect = l.rect / points;
+                        }
+                        Ok(News::Read(generation, turns, letters))
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.loaded = Some(loaded);
+    }
+
+    pub(super) fn end_reading(&mut self) {
+        self.view.reading = false;
+        self.view.pick = None;
+        self.view.words.clear();
     }
 
     /// Asks for the words of every page not read yet, the first page first.
@@ -87,6 +149,20 @@ impl Viewer {
             if letters.iter().any(|l| l.rect.contains(on)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
+            let link = self.view.links.get(page).and_then(|l| l.iter().find(|l| l.0.contains(on))).filter(|_| self.view.marking.is_none());
+            if let Some((_, link)) = link.cloned() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                // where it leads is said before it is clicked
+                response.clone().on_hover_text_at_pointer(link.to_string());
+                if response.clicked() {
+                    self.view.pick = None;
+                    match link {
+                        pages::Link::Page(page, y) => self.view.jump = Some((page, y)),
+                        pages::Link::Web(to) => self.start("xdg-open", to),
+                    }
+                    return;
+                }
+            }
         }
         if response.drag_started()
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
@@ -118,10 +194,13 @@ impl Viewer {
         } else if response.clicked() {
             self.view.pick = None;
         }
+        if self.highlighting() && (response.drag_stopped() || response.double_clicked()) {
+            self.highlight_picked();
+        }
     }
 
     /// The chosen part of a page: the first letter and the one after the last.
-    fn picked(&self, page: usize) -> Option<&[Letter]> {
+    pub(super) fn picked(&self, page: usize) -> Option<&[Letter]> {
         let [a, b] = self.view.pick?;
         let (from, to) = (a.min(b), a.max(b));
         let letters = self.view.words.get(&page).filter(|_| (from.0..=to.0).contains(&page))?;

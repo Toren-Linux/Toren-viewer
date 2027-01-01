@@ -108,18 +108,22 @@ def pdf(pages, password=None):
         owner = rc4(md5(word)[:5], word)
         key = md5(word + owner + struct.pack("<i", rights) + name)[:5]
     seal = lambda n, d: rc4(md5(key + struct.pack("<I", n)[:3] + b"\0\0")[:10], d) if password else d
-    objects = [b"<</Type/Catalog/Pages 2 0 R/Outlines 4 0 R>>", None, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>", None, None, None]
+    objects = [b"<</Type/Catalog/Pages 2 0 R/Outlines 4 0 R>>", None, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"] + [None] * 6
     kids = []
     for i in range(pages):
         body = f"BT /F 40 Tf 80 700 Td (Page {i + 1}) Tj /F 18 Tf 0 -50 Td (Some words to find.) Tj ET 0.9 0.4 0.3 rg 80 300 300 200 re f".encode()
         objects.append(b"<</Length %d>>stream\n" % len(body) + seal(len(objects) + 1, body) + b"\nendstream")
         kids.append(len(objects) + 1)
-        objects.append(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents %d 0 R/Resources<</Font<</F 3 0 R>>>>>>" % len(objects))
+        objects.append(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents %d 0 R/Resources<</Font<</F 3 0 R>>>>%s>>" % (len(objects), b"/Annots[7 0 R 8 0 R 9 0 R]" if i == 0 else b""))
     objects[1] = b"<</Type/Pages/Count %d/Kids[%s]>>" % (pages, b" ".join(b"%d 0 R" % k for k in kids))
     title = lambda n, t: b"<" + seal(n, t).hex().encode() + b">"
     objects[3] = b"<</Type/Outlines/First 5 0 R/Last 5 0 R/Count 1>>"
     objects[4] = b"<</Title %s/Parent 4 0 R/Dest[%d 0 R/Fit]/First 6 0 R/Last 6 0 R/Count 1>>" % (title(5, b"Start"), kids[0])
     objects[5] = b"<</Title %s/Parent 5 0 R/A<</S/GoTo/D[%d 0 R/XYZ 0 842 0]>>>>" % (title(6, b"The end"), kids[-1])
+    link = lambda y, does: b"<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[80 %d 380 %d]/%s>>" % (y, y + 20, does)
+    objects[6] = link(646, b"A<</S/URI/URI(https://example.org/)>>" if not password else b"Dest[%d 0 R/Fit]" % kids[0])
+    objects[7] = link(700, b"Dest[%d 0 R/XYZ 0 700 0]" % kids[-1])
+    objects[8] = link(300, b"A<</S/Launch/F 3 0 R>>")
     lock = b""
     if password:
         objects.append(b"<</Filter/Standard/V 1/R 2/P %d/O<%s>/U<%s>>>" % (rights, owner.hex().encode(), rc4(key, fill).hex().encode()))

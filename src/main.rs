@@ -8,8 +8,10 @@ mod doc;
 mod files;
 mod html;
 mod markdown;
+mod marks;
 mod media;
 mod mesh;
+mod ocr;
 mod office;
 mod pages;
 mod picture;
@@ -19,12 +21,13 @@ mod sound;
 mod table;
 mod text;
 mod theme;
+mod thumbs;
 
 use std::path::PathBuf;
 
 use eframe::egui;
 
-const USAGE: &str = "Usage: toren-viewer [--play] FILE\n\n  --play      start a video or sound at once\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in another app, C crop, Ctrl+P print,\nCtrl+E extract an archive, F2 rename, Delete move to the trash.\nVideo and sound: Space play or pause, left/right 5 seconds, up/down volume, M mute.\nCtrl+left/right always changes the file.";
+const USAGE: &str = "Usage: toren-viewer [--play] FILE\n\n  --play      start a video or sound at once\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in another app, G small pictures, T read the words in a picture,\nM mark and sign a PDF, C crop, Ctrl+P print,\nCtrl+E extract an archive, F2 rename, Delete move to the trash.\nVideo and sound: Space play or pause, left/right 5 seconds, up/down volume, M mute.\nCtrl+left/right always changes the file.";
 
 fn main() -> eframe::Result<()> {
     let mut path = None;
@@ -60,7 +63,11 @@ fn main() -> eframe::Result<()> {
             if let Some(words) = &p.words {
                 words.request(0, &egui::Context::default());
                 let words = words.ready.recv().ok().and_then(|r| r.what).unwrap_or_default();
-                summary += &format!("; words: {}", pages::plain(&words).replace('\n', " "));
+                summary += &format!("; words: {}", pages::plain(&words.letters).replace('\n', " "));
+                let links = words.links.iter().map(|(_, l)| l.to_string()).collect::<Vec<_>>();
+                if !links.is_empty() {
+                    summary += &format!("; links: {}", links.join(", "));
+                }
             }
             let contents = p.contents.iter().map(|c| format!("{}{} p{}", "-".repeat(c.depth), c.title, c.page + 1));
             summary += &format!("; contents: {}", contents.collect::<Vec<_>>().join(", "));

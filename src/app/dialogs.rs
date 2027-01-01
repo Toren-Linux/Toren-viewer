@@ -6,6 +6,9 @@ use crate::{archive, files};
 pub(super) enum Dialog {
     Rename { name: String, trouble: String, focus: bool },
     Trash,
+    Sign { lines: Vec<Vec<Pos2>> },
+    /// Marks would be lost; None closes the window.
+    Leave(Option<Box<Act>>),
     Print { printers: Option<Vec<String>>, printer: usize, copies: u32, pages: String },
 }
 
@@ -15,12 +18,14 @@ pub(super) enum News {
     Printers(Vec<String>),
     Member(u64, TempDir, PathBuf),
     Trashed(PathBuf),
+    /// The words in a picture that was turned so often.
+    Read(u64, u8, Vec<pages::Letter>),
     Saved(PathBuf),
 }
 
 impl Viewer {
     /// Does the work beside the window, which keeps answering.
-    fn work(&mut self, ctx: &egui::Context, words: &str, job: impl FnOnce() -> anyhow::Result<News> + Send + 'static) {
+    pub(super) fn work(&mut self, ctx: &egui::Context, words: &str, job: impl FnOnce() -> anyhow::Result<News> + Send + 'static) {
         if self.busy.is_some() {
             return self.say("Still busy with the last one");
         }
@@ -54,6 +59,17 @@ impl Viewer {
                     self.open(ctx, file);
                 }
             }
+            News::Read(generation, turns, letters) => {
+                if generation != self.generation || turns != self.view.turns {
+                    return;
+                }
+                if letters.is_empty() {
+                    return self.say("No words were found in this picture");
+                }
+                self.view.words.insert(0, letters);
+                self.view.reading = true;
+                self.say("Drag over the words, then press Ctrl+C");
+            }
             News::Trashed(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 if path == self.path {
@@ -71,6 +87,8 @@ impl Viewer {
             News::Saved(path) => {
                 let words = format!("Saved as {}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.siblings.clear();
+                // the new file has the marks
+                self.view.marks.clear();
                 self.open(ctx, path);
                 self.say(words);
             }
@@ -140,6 +158,15 @@ impl Viewer {
                 self.view.crop = if self.view.crop.is_some() { None } else { Some(inner) };
                 (self.view.zoom, self.view.pan) = (0.0, Vec2::ZERO);
             }
+            Act::Mark if self.can_mark() => self.mark_tools(),
+            Act::Unmark => {
+                self.view.marks.clear();
+                self.view.marking = None;
+            }
+            Act::Undo => self.undo_mark(),
+            Act::ReadWords => self.read_words(ctx),
+            Act::Grid => self.show_grid(ctx),
+            Act::SaveCopy if self.view.marking.is_some() => self.save_marks(ctx),
             Act::SaveCopy if self.can_crop() && (self.view.crop.is_some() || self.view.turns > 0) => {
                 let part = self.view.crop.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
                 let turns = self.view.turns;
@@ -159,6 +186,16 @@ impl Viewer {
         }
         if self.shown_picture() && self.back.is_empty() && self.can_wallpaper {
             rows.push((ico::WALLPAPER, "Set as wallpaper", "", Act::Wallpaper));
+        }
+        if self.can_mark() {
+            rows.push((ico::HIGHLIGHT, "Mark and sign", "M", Act::Mark));
+        }
+        if self.shown_picture() || (self.is_scan() && !self.view.scan) {
+            let words = if self.view.reading { "Stop choosing words" } else { "Read the words in it" };
+            rows.push((ico::SCAN, words, "T", Act::ReadWords));
+        }
+        if self.shown_picture() && self.back.is_empty() {
+            rows.push((ico::GRID, "Folder as small pictures", "G", Act::Grid));
         }
         if self.can_crop() {
             rows.push((ico::CROP, "Crop", "C", Act::Crop));
@@ -215,7 +252,7 @@ impl Viewer {
         let (mut close, mut done) = (false, false);
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::same(18)).corner_radius(self.round()).stroke(Stroke::new(1.0_f32, self.theme.line));
-        let shown = egui::Modal::new("ask".into()).frame(frame).show(ctx, |ui| {
+        let shown = egui::Modal::new(egui::Id::new(("ask", std::mem::discriminant(&dialog)))).frame(frame).show(ctx, |ui| {
             ui.set_width(340.0);
             let word = match &mut dialog {
                 Dialog::Rename { name, trouble, focus } => {
@@ -234,6 +271,20 @@ impl Viewer {
                         ui.label(RichText::new(trouble.as_str()).color(accent));
                     }
                     "Rename"
+                }
+                Dialog::Sign { lines } => {
+                    title(ui, "Draw your signature");
+                    Self::pad(ui, lines);
+                    ui.add_space(6.0);
+                    if ui.button("Start again").clicked() {
+                        lines.clear();
+                    }
+                    if lines.is_empty() { "" } else { "Use it" }
+                }
+                Dialog::Leave(_) => {
+                    title(ui, "Leave without your marks?");
+                    ui.label(RichText::new("They are not saved yet. Save a copy to keep them.").color(dim));
+                    "Leave"
                 }
                 Dialog::Trash => {
                     title(ui, "Move to trash?");
@@ -303,6 +354,18 @@ impl Viewer {
                 }
                 Err(e) => self.dialog = Some(Dialog::Rename { name, trouble: format!("{e:#}"), focus: false }),
             },
+            Dialog::Sign { lines } => match crate::marks::keep_signature(&lines) {
+                Ok(()) => self.signed(),
+                Err(e) => self.say(format!("{e:#}")),
+            },
+            Dialog::Leave(act) => {
+                self.view.marks.clear();
+                self.view.marking = None;
+                match act {
+                    Some(act) => self.act(ctx, *act),
+                    None => ctx.send_viewport_cmd(ViewportCommand::Close),
+                }
+            }
             Dialog::Trash => self.work(ctx, "Moving to the trash…", move || files::trash(&path).map(|_| News::Trashed(path))),
             Dialog::Print { printers, printer, copies, pages } => match files::page_range(&pages) {
                 Some(range) => self.work(ctx, "Sending to the printer…", move || {
