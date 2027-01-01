@@ -41,7 +41,7 @@ impl Theme {
         };
         let paper = get("background", 0x0c0d10);
         let light = 0.3 * paper.r() as f32 + 0.6 * paper.g() as f32 + 0.1 * paper.b() as f32;
-        // the file Settings -> Desktop -> Look -> Rounded corners writes; outside Toren there is none
+        // the file Settings -> Appearance -> Style -> Rounded corners writes; outside Toren there is none
         let corners = dirs::config_dir().and_then(|d| fs::read_to_string(d.join("gtk-4.0/toren-corners.css")).ok());
         Self {
             paper,
@@ -110,8 +110,8 @@ pub fn fonts(ctx: &egui::Context) {
         f.font_data.insert(name.into(), FontData::from_owned(bytes).into());
         true
     };
-    let body = add(&mut f, "body", &["/usr/share/fonts/TTF/SpaceGrotesk-Regular.ttf"]);
-    let bold = add(&mut f, "bold", &["/usr/share/fonts/TTF/SpaceGrotesk-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"]);
+    let body = add(&mut f, "body", &["/usr/share/fonts/TTF/inter/Inter-Regular.ttf", "/usr/share/fonts/TTF/SpaceGrotesk-Regular.ttf"]);
+    let bold = add(&mut f, "bold", &["/usr/share/fonts/TTF/inter/Inter-SemiBold.ttf", "/usr/share/fonts/TTF/SpaceGrotesk-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"]);
     let mono = add(&mut f, "mono", &["/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"]);
     let glyphs = add(&mut f, "glyphs", &["/usr/share/fonts/TTF/MaterialSymbolsRounded.ttf"]);
     let wide = add(&mut f, "wide", &["/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"]);

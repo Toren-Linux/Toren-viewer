@@ -46,15 +46,98 @@ pub fn to_color(image: DynamicImage) -> ColorImage {
 }
 
 fn decode(bytes: &[u8]) -> Result<DynamicImage> {
+    decode_with_profile(bytes).map(|d| d.0)
+}
+
+/// With the colour profile, which a saved copy keeps.
+fn decode_with_profile(bytes: &[u8]) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_alloc = Some(1 << 30);
     reader.limits(limits);
     let mut decoder = reader.into_decoder()?;
     let turn = decoder.orientation()?;
+    let profile = decoder.icc_profile().ok().flatten();
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(turn);
-    Ok(image)
+    Ok((image, profile))
+}
+
+/// A picture no larger than a side, for the pages of a comic.
+pub fn within(bytes: &[u8], side: u32) -> Option<ColorImage> {
+    let image = decode(bytes).ok()?;
+    Some(to_color(if image.width() > side { image.resize(side, side * 3, image::imageops::FilterType::Triangle) } else { image }))
+}
+
+/// The one picture of a file in its full size.
+pub fn still(bytes: &[u8], ext: &str) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+    Ok(match ext {
+        "jxl" => (DynamicImage::from_decoder(jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))?)?, None),
+        "kra" | "ora" => decode_with_profile(&merged(bytes)?)?,
+        _ if MAGICK.contains(&ext) => decode_with_profile(&magick(bytes, ext)?)?,
+        // TGA has no mark of its own to be known by
+        "tga" => (image::load_from_memory_with_format(bytes, image::ImageFormat::Tga)?, None),
+        _ => decode_with_profile(bytes)?,
+    })
+}
+
+/// Any picture as it is shown, drawings too.
+pub fn drawn(path: &Path, ext: &str) -> Result<DynamicImage> {
+    if !matches!(ext, "svg" | "svgz") {
+        return Ok(still(&doc::read(path)?, ext)?.0);
+    }
+    let (image, ..) = svg(&doc::read(path)?, 3000.0)?;
+    let [w, h] = image.size;
+    let bytes = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    Ok(image::RgbaImage::from_raw(w as u32, h as u32, bytes).context("it has no size")?.into())
+}
+
+/// What the camera wrote down.
+fn photo(bytes: &[u8]) -> Vec<(&'static str, String)> {
+    use exif::{In, Tag, Value};
+    let Ok(all) = exif::Reader::new().read_from_container(&mut Cursor::new(bytes)) else { return Vec::new() };
+    let words = |tag: Tag| -> Option<String> {
+        let field = all.get_field(tag, In::PRIMARY)?;
+        let s = match &field.value {
+            Value::Ascii(v) => v.iter().map(|s| String::from_utf8_lossy(s)).collect::<Vec<_>>().join(" "),
+            _ => field.display_value().with_unit(&all).to_string(),
+        };
+        let s = s.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let camera = match (words(Tag::Make), words(Tag::Model)) {
+        // many models begin with the maker's name
+        (Some(make), Some(model)) => {
+            let first = make.split(' ').next().unwrap_or("").to_lowercase();
+            Some(if model.to_lowercase().starts_with(&first) { model } else { format!("{make} {model}") })
+        }
+        (make, model) => model.or(make),
+    };
+    // 2026:12:31 23:59:00 is how a photo has it
+    let taken = words(Tag::DateTimeOriginal).map(|t| match t.split_once(' ') {
+        Some((day, time)) => format!("{} {time}", day.replace(':', "-")),
+        None => t,
+    });
+    let angle = |tag: Tag, side: Tag, minus: &str| -> Option<f64> {
+        let Value::Rational(v) = &all.get_field(tag, In::PRIMARY)?.value else { return None };
+        let n = |i: usize| v.get(i).map(|r| r.to_f64()).filter(|n| n.is_finite());
+        let size = n(0)? + n(1).unwrap_or(0.0) / 60.0 + n(2).unwrap_or(0.0) / 3600.0;
+        Some(if words(side).is_some_and(|s| s.starts_with(minus)) { -size } else { size })
+    };
+    let place = angle(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S").zip(angle(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W"));
+    [
+        ("Camera", camera),
+        ("Taken", taken),
+        ("Lens", words(Tag::LensModel)),
+        ("Exposure", words(Tag::ExposureTime)),
+        ("Aperture", words(Tag::FNumber)),
+        ("ISO", words(Tag::PhotographicSensitivity)),
+        ("Focal length", words(Tag::FocalLength)),
+        ("Place", place.filter(|p| *p != (0.0, 0.0)).map(|(a, b)| format!("{a:.5}, {b:.5}"))),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| Some((k, v?)))
+    .collect()
 }
 
 /// A picture inside a document.
@@ -102,14 +185,7 @@ pub fn load(path: &Path, ext: &str) -> Result<Loaded> {
             animation(image::codecs::png::PngDecoder::new(Cursor::new(&bytes))?.apng()?)?
         }
         _ => {
-            let image = match ext {
-                "jxl" => DynamicImage::from_decoder(jxl_oxide::integration::JxlDecoder::new(Cursor::new(&bytes))?)?,
-                "kra" | "ora" => decode(&merged(&bytes)?)?,
-                _ if MAGICK.contains(&ext) => decode(&magick(&bytes, ext)?)?,
-                // TGA has no mark of its own to be known by
-                "tga" => image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)?,
-                _ => decode(&bytes)?,
-            };
+            let (image, _) = still(&bytes, ext)?;
             size = Some((image.width(), image.height()));
             vec![(to_color(image), Duration::ZERO)]
         }
@@ -117,7 +193,11 @@ pub fn load(path: &Path, ext: &str) -> Result<Loaded> {
     let [w, h] = frames[0].0.size;
     let (w, h) = size.unwrap_or((w as u32, h as u32));
     let count = frames.len();
-    let loaded = Loaded::new(Doc::Picture(Picture { frames, ink: false })).fact("Size", format!("{w} × {h}"));
+    let mut loaded = Loaded::new(Doc::Picture(Picture { frames, ink: false })).fact("Size", format!("{w} × {h}"));
+    // a damaged note of the camera must not cost the picture
+    for (name, value) in std::panic::catch_unwind(|| photo(&bytes)).unwrap_or_default() {
+        loaded = loaded.fact(name, value);
+    }
     Ok(if count > 1 { loaded.fact("Frames", count) } else { loaded })
 }
 

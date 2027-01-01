@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes one small file of each kind in DIR, for trying the viewer by hand and for
 tests/formats.rs. Uses ImageMagick and ffmpeg where they are installed."""
-import gzip, io, json, os, shutil, sqlite3, struct, subprocess, sys, tarfile, zipfile
+import gzip, hashlib, io, json, os, shutil, sqlite3, struct, subprocess, sys, tarfile, zipfile
 
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
@@ -85,25 +85,81 @@ put("cube.stl", b"\0" * 80 + struct.pack("<I", len(tris)) + b"".join(struct.pack
 put("cube.ply", "ply\nformat ascii 1.0\nelement vertex 8\nproperty float x\nproperty float y\nproperty float z\nelement face 6\nproperty list uchar int vertex_indices\nend_header\n" + "".join("%d %d %d\n" % c for c in cube) + "".join("4 %d %d %d %d\n" % tuple(i - 1 for i in q) for q in quads))
 
 
-def pdf(pages):
-    objects = [b"<</Type/Catalog/Pages 2 0 R>>", None, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+def rc4(key, data):
+    box, j, out = list(range(256)), 0, bytearray()
+    for i in range(256):
+        j = (j + box[i] + key[i % len(key)]) % 256
+        box[i], box[j] = box[j], box[i]
+    i = j = 0
+    for c in data:
+        i = (i + 1) % 256
+        j = (j + box[i]) % 256
+        box[i], box[j] = box[j], box[i]
+        out.append(c ^ box[(box[i] + box[j]) % 256])
+    return bytes(out)
+
+
+def pdf(pages, password=None):
+    """With a table of contents, and locked when a password is given."""
+    md5 = lambda d: hashlib.md5(d).digest()
+    fill = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+    if password:
+        word, rights, name = (password.encode() + fill)[:32], -4, b"toren-viewer-pdf"
+        owner = rc4(md5(word)[:5], word)
+        key = md5(word + owner + struct.pack("<i", rights) + name)[:5]
+    seal = lambda n, d: rc4(md5(key + struct.pack("<I", n)[:3] + b"\0\0")[:10], d) if password else d
+    objects = [b"<</Type/Catalog/Pages 2 0 R/Outlines 4 0 R>>", None, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>", None, None, None]
     kids = []
     for i in range(pages):
-        body = f"BT /F 40 Tf 80 700 Td (Page {i + 1}) Tj ET 0.9 0.4 0.3 rg 80 400 300 200 re f".encode()
-        objects.append(b"<</Length %d>>stream\n" % len(body) + body + b"\nendstream")
+        body = f"BT /F 40 Tf 80 700 Td (Page {i + 1}) Tj /F 18 Tf 0 -50 Td (Some words to find.) Tj ET 0.9 0.4 0.3 rg 80 300 300 200 re f".encode()
+        objects.append(b"<</Length %d>>stream\n" % len(body) + seal(len(objects) + 1, body) + b"\nendstream")
         kids.append(len(objects) + 1)
         objects.append(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents %d 0 R/Resources<</Font<</F 3 0 R>>>>>>" % len(objects))
     objects[1] = b"<</Type/Pages/Count %d/Kids[%s]>>" % (pages, b" ".join(b"%d 0 R" % k for k in kids))
+    title = lambda n, t: b"<" + seal(n, t).hex().encode() + b">"
+    objects[3] = b"<</Type/Outlines/First 5 0 R/Last 5 0 R/Count 1>>"
+    objects[4] = b"<</Title %s/Parent 4 0 R/Dest[%d 0 R/Fit]/First 6 0 R/Last 6 0 R/Count 1>>" % (title(5, b"Start"), kids[0])
+    objects[5] = b"<</Title %s/Parent 5 0 R/A<</S/GoTo/D[%d 0 R/XYZ 0 842 0]>>>>" % (title(6, b"The end"), kids[-1])
+    lock = b""
+    if password:
+        objects.append(b"<</Filter/Standard/V 1/R 2/P %d/O<%s>/U<%s>>>" % (rights, owner.hex().encode(), rc4(key, fill).hex().encode()))
+        lock = b"/Encrypt %d 0 R/ID[<%s><%s>]" % (len(objects), name.hex().encode(), name.hex().encode())
     b, at = io.BytesIO(b"%PDF-1.4\n"), []
     b.seek(0, 2)
     for i, o in enumerate(objects):
         at.append(b.tell()); b.write(b"%d 0 obj\n" % (i + 1) + o + b"\nendobj\n")
     x = b.tell()
     b.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(at) + 1) + b"".join(b"%010d 00000 n \n" % a for a in at))
-    b.write(b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(at) + 1, x))
+    b.write(b"trailer<</Size %d/Root 1 0 R%s>>\nstartxref\n%d\n%%%%EOF" % (len(at) + 1, lock, x))
     return b.getvalue()
 
 
+def exif():
+    """What a camera writes into a photo."""
+    parts = lambda *v: b"".join(struct.pack(">II", *p) for p in v)
+    def table(at, rows):
+        head, body, room = struct.pack(">H", len(rows)), b"", at + 2 + 12 * len(rows) + 4
+        for tag, kind, count, data in rows:
+            if len(data) <= 4:
+                data = data.ljust(4, b"\0")
+            else:
+                body, data = body + data, struct.pack(">I", room + len(body))
+            head += struct.pack(">HHI", tag, kind, count) + data
+        return head + b"\0" * 4 + body
+    text = lambda tag, t: (tag, 2, len(t) + 1, t.encode() + b"\0")
+    first = lambda a, b: table(8, [text(0x10F, "Acme"), text(0x110, "Snap 5"), (0x8769, 4, 1, struct.pack(">I", a)), (0x8825, 4, 1, struct.pack(">I", b))])
+    a = 8 + len(first(0, 0))
+    camera = table(a, [(0x829A, 5, 1, parts((1, 250))), (0x829D, 5, 1, parts((28, 10))), (0x8827, 3, 1, struct.pack(">H", 200)),
+        text(0x9003, "2026:12:31 23:59:00"), (0x920A, 5, 1, parts((35, 1)))])
+    place = table(a + len(camera), [text(1, "S"), (2, 5, 3, parts((33, 1), (30, 1), (0, 1))), text(3, "E"), (4, 5, 3, parts((151, 1), (15, 1), (0, 1)))])
+    data = b"Exif\0\0MM\0*\0\0\0\x08" + first(a, a + len(camera)) + camera + place
+    return b"\xff\xe1" + struct.pack(">H", len(data) + 2) + data
+
+
 put("paper.pdf", pdf(12))
+put("locked.pdf", pdf(3, "toren"))
+if os.path.exists("picture.jpg"):
+    jpg = open("picture.jpg", "rb").read()
+    put("photo.jpg", jpg[:2] + exif() + jpg[2:])
 run("ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=s=640x360:d=3", "-f", "lavfi", "-i", "sine=d=3", "clip.mp4")
 run("ffmpeg", "-y", "-f", "lavfi", "-i", "sine=f=330:d=3", "-metadata", "title=Tone", "tone.mp3")

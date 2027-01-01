@@ -25,6 +25,8 @@ pub enum Doc {
     Media(media::Media),
     Mesh(mesh::Mesh),
     Bytes(Vec<u8>),
+    /// A PDF that asks for a password.
+    Locked { wrong: bool },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -87,6 +89,7 @@ impl Doc {
             Doc::Media(_) => "media",
             Doc::Mesh(_) => "3d",
             Doc::Bytes(_) => "bytes",
+            Doc::Locked { .. } => "locked",
         }
     }
 }
@@ -124,7 +127,16 @@ pub fn human(n: u64) -> String {
 /// Reads any file. Never fails: what no reader takes is shown as bytes, and a
 /// reader that breaks on a damaged file does not take the window with it.
 pub fn load(path: &Path) -> Loaded {
-    let taken = catch_unwind(AssertUnwindSafe(|| open(path)));
+    attempt(path, || open(path))
+}
+
+/// Reads a PDF with its password.
+pub fn unlock(path: &Path, password: &str) -> Loaded {
+    attempt(path, || pages::pdf(path, password))
+}
+
+fn attempt(path: &Path, read: impl FnOnce() -> Result<Loaded>) -> Loaded {
+    let taken = catch_unwind(AssertUnwindSafe(read));
     match taken {
         Ok(Ok(loaded)) => loaded,
         other => {
@@ -238,7 +250,7 @@ fn by_type(path: &Path, ext: &str) -> Result<Option<Loaded>> {
             Err(e) if ext == "db" => return other(path, &head(path, 8192)?).map(Some).map_err(|_| e),
             Err(e) => return Err(e),
         },
-        "pdf" => pages::pdf(path)?,
+        "pdf" => pages::pdf(path, "")?,
         "cbz" => pages::comic(path)?,
         "zip" | "jar" | "apk" | "aab" | "war" | "whl" | "xpi" | "vsix" | "kmz" | "nupkg" | "ipa" => archive::zip(path)?,
         "7z" => archive::seven(path)?,

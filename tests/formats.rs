@@ -23,7 +23,8 @@ const EXPECT: &[(&str, &str, &str)] = &[
     ("talk.pptx", "document", ""),
     ("book.ipynb", "document", ""),
     ("story.epub", "document", "A Story"),
-    ("paper.pdf", "pages", "595x842"),
+    ("paper.pdf", "pages", "595x842; words: Page 1 Some words to find.; contents: Start p1, -The end p12"),
+    ("locked.pdf", "locked", ""),
     ("strip.cbz", "pages", "Pages: 3; first page"),
     ("things.zip", "listing", "Files: 3"),
     ("things.tar.gz", "listing", "Files: 2"),
@@ -39,6 +40,8 @@ const EXPECT: &[(&str, &str, &str)] = &[
     ("broken.docx", "bytes", ""),
     // these need ImageMagick or ffmpeg, so they are checked only where the sample could be made
     ("picture.jpg", "picture", "640"),
+    ("photo.jpg", "picture", "Camera: Acme Snap 5; Taken: 2026-12-31 23:59:00"),
+    ("photo.jpg", "picture", "Place: -33.50000, 151.25000"),
     ("picture.webp", "picture", "640"),
     ("picture.gif", "picture", "640"),
     ("picture.bmp", "picture", "640"),

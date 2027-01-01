@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use tempfile::TempDir;
+
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Pos2, Rect, RichText,
@@ -19,7 +21,13 @@ use crate::text::Text;
 use crate::theme::{self, Theme};
 use crate::player::Player;
 use crate::sound::Spectrum;
-use crate::{apps, media, office, picture};
+use crate::{apps, files, media, office, pages, picture, places};
+
+mod crop;
+mod dialogs;
+mod pdf;
+
+use dialogs::{Dialog, News};
 
 mod ico {
     pub const LIST: &str = "\u{f114}";
@@ -52,6 +60,16 @@ mod ico {
     pub const MUTE: &str = "\u{e04f}";
     pub const WORDS: &str = "\u{e048}";
     pub const NOTE: &str = "\u{e405}";
+    pub const MORE: &str = "\u{e5d4}";
+    pub const BACK: &str = "\u{e5c4}";
+    pub const CROP: &str = "\u{e3be}";
+    pub const SAVE: &str = "\u{e161}";
+    pub const TRASH: &str = "\u{e872}";
+    pub const RENAME: &str = "\u{e3c9}";
+    pub const WALLPAPER: &str = "\u{e1bc}";
+    pub const PRINT: &str = "\u{e8ad}";
+    pub const EXTRACT: &str = "\u{e169}";
+    pub const LOCK: &str = "\u{e897}";
 }
 
 /// How many bars move with the sound.
@@ -66,6 +84,23 @@ enum ScrollKind {
     Table(usize),
     Listing,
     Bytes,
+}
+
+/// What the panel at the side shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Files,
+    Previews,
+    Contents,
+}
+
+/// The archive a shown file came from, as it was left.
+struct Back {
+    path: PathBuf,
+    closed: HashSet<usize>,
+    scroll: f32,
+    /// Holds the unpacked file, and removes it when dropped.
+    dir: TempDir,
 }
 
 /// What the user did to the current file's view.
@@ -108,6 +143,30 @@ struct View {
     wave: Vec<f32>,
     spectrum: Option<Spectrum>,
     bars: Vec<f32>,
+    /// Pages: the words read so far, the found ones and the chosen ones.
+    words: HashMap<usize, Vec<pages::Letter>>,
+    words_asked: HashSet<usize>,
+    found: Vec<(usize, usize, usize)>,
+    pick: Option<[(usize, usize); 2]>,
+    copy_all: bool,
+    /// Go to a page, and to these points on it.
+    jump: Option<(usize, f32)>,
+    /// The page at the top of the window, and the part of it above.
+    place: f64,
+    previews: HashMap<usize, TextureHandle>,
+    previews_asked: HashSet<usize>,
+    preview: Option<usize>,
+    preview_held: bool,
+    headings: Vec<(usize, String, usize)>,
+    password: String,
+    focus_password: bool,
+    /// Listing: where it was before a file in it was opened.
+    start: Option<f32>,
+    /// Seconds a video continues at.
+    resume: Option<f64>,
+    /// The part of the picture to keep, in fractions of it.
+    crop: Option<Rect>,
+    grab: Option<[bool; 4]>,
 }
 
 impl View {
@@ -146,6 +205,24 @@ impl View {
             wave: Vec::new(),
             spectrum: None,
             bars: vec![0.0; BARS],
+            words: HashMap::new(),
+            words_asked: HashSet::new(),
+            found: Vec::new(),
+            pick: None,
+            copy_all: false,
+            jump: None,
+            place: 0.0,
+            previews: HashMap::new(),
+            previews_asked: HashSet::new(),
+            preview: None,
+            preview_held: false,
+            headings: Vec::new(),
+            password: String::new(),
+            focus_password: true,
+            start: None,
+            resume: None,
+            crop: None,
+            grab: None,
         }
     }
 }
@@ -156,6 +233,7 @@ const RICH_TOP: f32 = 22.0;
 const RICH_GAP: f32 = 10.0;
 
 pub struct Viewer {
+    ctx: egui::Context,
     last_frame: Instant,
     theme: Theme,
     icons: bool,
@@ -168,8 +246,14 @@ pub struct Viewer {
     started: Instant,
     send: Sender<(u64, PathBuf, Loaded)>,
     receive: Receiver<(u64, PathBuf, Loaded)>,
-    notice_send: Sender<String>,
-    notice_receive: Receiver<String>,
+    notice_send: Sender<News>,
+    notice_receive: Receiver<News>,
+    dialog: Option<Dialog>,
+    /// What is being done in the background.
+    busy: Option<String>,
+    back: Vec<Back>,
+    side: Side,
+    can_wallpaper: bool,
     /// The next picture, read before it is asked for.
     ahead: Option<(PathBuf, Loaded)>,
     list: bool,
@@ -198,6 +282,17 @@ enum Act {
     CopyPath,
     CopyContent,
     Full,
+    /// Open a file of the archive.
+    Member(usize),
+    Back,
+    Unlock,
+    Extract,
+    Rename,
+    Trash,
+    Wallpaper,
+    Print,
+    Crop,
+    SaveCopy,
 }
 
 impl Viewer {
@@ -208,6 +303,7 @@ impl Viewer {
         let (send, receive) = channel();
         let (notice_send, notice_receive) = channel();
         let mut me = Self {
+            ctx: cc.egui_ctx.clone(),
             last_frame: Instant::now(),
             theme,
             icons: theme::has_icons(),
@@ -222,6 +318,11 @@ impl Viewer {
             receive,
             notice_send,
             notice_receive,
+            dialog: None,
+            busy: None,
+            back: Vec::new(),
+            side: Side::Files,
+            can_wallpaper: files::installed("toren-wallpaper"),
             ahead: None,
             list: false,
             info: false,
@@ -239,6 +340,11 @@ impl Viewer {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.remember();
+        self.dialog = None;
+        while self.back.last().is_some_and(|b| !path.starts_with(b.dir.path())) {
+            self.back.pop();
+        }
         if self.path.parent() != path.parent() || self.siblings.is_empty() {
             self.siblings = siblings(&path);
         }
@@ -270,6 +376,52 @@ impl Viewer {
             let _ = send.send((generation, path, loaded));
             ctx.request_repaint();
         });
+    }
+
+    /// Writes down where a long document or video is left.
+    fn remember(&self) {
+        let Some(loaded) = self.loaded.as_ref().filter(|_| self.back.is_empty()) else { return };
+        let at = match &loaded.doc {
+            Doc::Pages(_) if self.view.scroll_kind == ScrollKind::Pages && self.view.jump.is_none() => {
+                Some(self.view.place).filter(|p| *p >= 0.5)
+            }
+            Doc::Rich { .. } if self.view.scroll_kind == ScrollKind::Rich && !self.view.source => {
+                let far = self.view.scroll.y > self.view.scroll_view.y * 2.0;
+                self.view.rich_anchor.filter(|_| far).map(|a| a.0 as f64)
+            }
+            Doc::Media(m) if m.video || m.seconds >= 600.0 => match self.player.as_ref().filter(|p| p.on) {
+                Some(p) => Some(p.now()).filter(|s| p.length >= 300.0 && (30.0..p.length * 0.95).contains(s)),
+                None => return,
+            },
+            _ => return,
+        };
+        places::set(&self.path, at);
+    }
+
+    /// Goes on where the file was left.
+    fn resume(&mut self) {
+        let Some(loaded) = self.loaded.as_ref() else { return };
+        self.view.headings = Self::headings(&loaded.doc);
+        if !self.back.is_empty() {
+            return;
+        }
+        let words = match (&loaded.doc, places::get(&self.path)) {
+            (Doc::Pages(p), Some(at)) => {
+                let page = (at as usize).min(p.sizes.len() - 1);
+                self.view.jump = Some((page, at.fract() as f32 * p.sizes[page][1]));
+                format!("Back at page {}", page + 1)
+            }
+            (Doc::Rich { blocks, .. }, Some(at)) if (at as usize) < blocks.len() => {
+                self.view.go = Some(at as usize);
+                "Back where you stopped reading".into()
+            }
+            (Doc::Media(m), Some(at)) if at < m.seconds => {
+                self.view.resume = Some(at);
+                format!("Goes on at {}", media::clock(at))
+            }
+            _ => return,
+        };
+        self.say(words);
     }
 
     fn look_ahead(&mut self, ctx: &egui::Context) {
@@ -316,7 +468,12 @@ impl Viewer {
                 self.text_size = 14.0;
                 self.view.heights.clear();
             }
-            Act::Turn => self.view.turns = (self.view.turns + 1) % 4,
+            Act::Turn => {
+                self.view.turns = (self.view.turns + 1) % 4;
+                // the frame turns with the picture
+                let turned = |r: Rect| Rect::from_min_max(pos2(1.0 - r.max.y, r.min.x), pos2(1.0 - r.min.y, r.max.x));
+                self.view.crop = self.view.crop.map(turned);
+            }
             Act::Find => {
                 self.view.find.get_or_insert_default();
                 self.view.focus_find = true;
@@ -337,6 +494,22 @@ impl Viewer {
                 self.full = !self.full;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.full));
             }
+            Act::Member(i) => self.member(ctx, i),
+            Act::Back => self.go_back(ctx),
+            Act::Unlock => {
+                let password = std::mem::take(&mut self.view.password);
+                self.generation += 1;
+                self.started = Instant::now();
+                self.loaded = None;
+                self.view.focus_password = true;
+                let (send, ctx, generation, path) = (self.send.clone(), ctx.clone(), self.generation, self.path.clone());
+                std::thread::spawn(move || {
+                    let loaded = doc::unlock(&path, &password);
+                    let _ = send.send((generation, path, loaded));
+                    ctx.request_repaint();
+                });
+            }
+            other => self.file_act(ctx, other),
         }
     }
 
@@ -353,7 +526,7 @@ impl Viewer {
         match from {
             _ if !p.on => {
                 p.length = seconds;
-                p.play(&self.path, from.unwrap_or(0.0), video);
+                p.play(&self.path, from.or(self.view.resume.take()).unwrap_or(0.0), video);
             }
             Some(to) => p.seek(to),
             None => p.toggle(),
@@ -366,7 +539,7 @@ impl Viewer {
         let is_text = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Text(_) | Doc::Rich { source: Some(_), .. }));
         std::thread::spawn(move || {
             if let Err(words) = apps::open_other(&path, is_text) {
-                let _ = send.send(words);
+                let _ = send.send(News::Say(words));
                 ctx.request_repaint();
             }
         });
@@ -384,6 +557,18 @@ impl Viewer {
     }
 
     fn copy(&mut self, ctx: &egui::Context) {
+        if let Some(words) = self.picked_words() {
+            ctx.copy_text(words);
+            return self.say("Copied");
+        }
+        if let Some(loaded) = self.loaded.take_if(|l| matches!(&l.doc, Doc::Pages(p) if p.words.is_some())) {
+            if let Doc::Pages(p) = &loaded.doc {
+                self.all_words(ctx, p);
+            }
+            self.view.copy_all = true;
+            self.loaded = Some(loaded);
+            return self.say("Copying the words…");
+        }
         let words = match self.loaded.as_ref().map(|l| &l.doc) {
             Some(Doc::Picture(p)) if !p.ink => {
                 ctx.copy_image(p.frames[self.view.frame.min(p.frames.len() - 1)].0.clone());
@@ -405,18 +590,43 @@ impl Viewer {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
+        // a question is answered first
+        if self.dialog.is_some() {
+            return;
+        }
         if ctx.wants_keyboard_input() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.view.find = None;
-                self.view.hits.clear();
-                self.view.hit = 0;
-                self.view.go = None;
+                self.end_find();
             }
             return;
         }
         let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
         let none = Modifiers::NONE;
         let command = Modifiers::COMMAND;
+        if self.view.pick.is_some() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            self.act(ctx, Act::CopyContent);
+        }
+        if self.view.crop.is_some() {
+            if hit(none, Key::Escape) {
+                self.view.crop = None;
+            }
+            if hit(none, Key::Enter) {
+                self.act(ctx, Act::SaveCopy);
+            }
+        }
+        for (m, key, act) in [
+            (command, Key::P, Act::Print),
+            (command, Key::S, Act::SaveCopy),
+            (command, Key::E, Act::Extract),
+            (none, Key::F2, Act::Rename),
+            (none, Key::Delete, Act::Trash),
+            (none, Key::C, Act::Crop),
+            (none, Key::Backspace, Act::Back),
+        ] {
+            if hit(m, key) {
+                self.act(ctx, act);
+            }
+        }
         if hit(command, Key::F) || hit(none, Key::Slash) {
             self.act(ctx, Act::Find);
         }
@@ -432,12 +642,11 @@ impl Viewer {
         }
         if hit(none, Key::Escape) {
             if self.view.find.is_some() {
-                self.view.find = None;
-                self.view.hits.clear();
-                self.view.hit = 0;
-                self.view.go = None;
+                self.end_find();
             } else if self.full {
                 self.act(ctx, Act::Full);
+            } else if !self.back.is_empty() {
+                self.act(ctx, Act::Back);
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -519,12 +728,33 @@ impl Viewer {
         }
     }
 
+    fn end_find(&mut self) {
+        self.view.find = None;
+        self.view.hits.clear();
+        self.view.found.clear();
+        self.view.hit = 0;
+        self.view.go = None;
+    }
+
     fn search(&mut self) {
         let Some(query) = self.view.find.as_ref().map(|q| q.to_lowercase()) else { return };
         self.view.hits.clear();
         self.view.hit = 0;
         self.view.go = None;
+        self.view.found.clear();
         if query.is_empty() {
+            return;
+        }
+        if let Some(loaded) = self.loaded.take_if(|l| matches!(l.doc, Doc::Pages(_))) {
+            self.find_in_pages(&query);
+            self.view.go = self.view.hits.first().copied();
+            if let Doc::Pages(p) = &loaded.doc {
+                // the last words read are of the pages that were not asked for
+                if self.view.words_asked.len() < p.sizes.len() {
+                    self.all_words(&self.ctx.clone(), p);
+                }
+            }
+            self.loaded = Some(loaded);
             return;
         }
         let Some(loaded) = &self.loaded else { return };
@@ -559,6 +789,9 @@ impl Viewer {
                 if self.button(ui, ico::LIST, "Files", "Files in this folder  (B)", self.list) {
                     self.list = !self.list;
                 }
+                if !self.back.is_empty() && self.button(ui, ico::BACK, "Back", "Back to the archive  (Backspace)", false) {
+                    acts.push(Act::Back);
+                }
                 if self.siblings.len() > 1 {
                     if self.button(ui, ico::PREV, "<", "Previous file  (←)", false) {
                         acts.push(Act::Step(-1));
@@ -589,27 +822,31 @@ impl Viewer {
         if self.button(ui, ico::FULL, "Full", "Full screen  (F)", self.full) {
             acts.push(Act::Full);
         }
+        // a small window keeps the main ones; the rest have keys, or are in the menu
+        let narrow = ui.ctx().screen_rect().width() < 620.0;
+        self.menu(ui, narrow, acts);
         if self.button(ui, ico::INFO, "Info", "Details  (I)", self.info) {
             self.info = !self.info;
         }
-        if self.button(ui, ico::OPEN, "Open", "Open in another app  (Enter)", false) {
+        if !narrow && self.button(ui, ico::OPEN, "Open", "Open in another app  (Enter)", false) {
             acts.push(Act::Default);
         }
-        if self.button(ui, ico::COPY, "Copy", "Copy all of it  (Ctrl+K)", false) {
+        if !narrow && self.button(ui, ico::COPY, "Copy", "Copy all of it  (Ctrl+K)", false) {
             acts.push(Act::CopyContent);
         }
         let Some(loaded) = &self.loaded else { return };
         let (zoomable, find, picture, moving, source) = match &loaded.doc {
             Doc::Picture(p) => (true, false, true, p.frames.len() > 1, false),
-            Doc::Pages(_) | Doc::Mesh(_) => (true, false, false, false, false),
+            Doc::Pages(p) => (true, p.words.is_some(), false, false, false),
+            Doc::Mesh(_) => (true, false, false, false, false),
             Doc::Text(_) => (true, true, false, false, false),
             Doc::Rich { source, .. } => (true, true, false, false, source.is_some()),
             Doc::Tables(_) | Doc::Listing(_) => (true, true, false, false, false),
             Doc::Bytes(_) => (true, false, false, false, false),
-            Doc::Media(_) => (false, false, false, false, false),
+            Doc::Media(_) | Doc::Locked { .. } => (false, false, false, false, false),
         };
         if picture {
-            if self.button(ui, ico::SHOW, "Show", "Slideshow  (S)", self.show.is_some()) {
+            if !narrow && self.button(ui, ico::SHOW, "Show", "Slideshow  (S)", self.show.is_some()) {
                 self.show = if self.show.is_some() { None } else { Some(Instant::now()) };
             }
             if self.button(ui, ico::TURN, "Turn", "Rotate  (R)", false) {
@@ -626,7 +863,7 @@ impl Viewer {
             self.view.source = !self.view.source;
             self.search();
         }
-        if zoomable {
+        if zoomable && !narrow {
             if self.button(ui, ico::FIT, "Fit", "Reset the size  (0)", false) {
                 acts.push(Act::Fit);
             }
@@ -679,8 +916,13 @@ impl Viewer {
                     self.view.hit = hit;
                     self.view.go = Some(go);
                 }
+                let reading = match self.loaded.as_ref().map(|l| &l.doc) {
+                    Some(Doc::Pages(p)) => self.view.words.len() < p.sizes.len(),
+                    _ => false,
+                };
                 let said = match (count, self.view.find.as_deref()) {
                     (_, Some("") | None) => String::new(),
+                    (0, _) if reading => "Looking…".into(),
                     (0, _) => "No matches".into(),
                     (n, _) => format!("{} of {n}", self.view.hit.min(n - 1) + 1),
                 };
@@ -690,8 +932,39 @@ impl Viewer {
     }
 
     fn side_list(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let pages = matches!(self.loaded.as_ref().map(|l| &l.doc), Some(Doc::Pages(_)));
+        let contents = !self.view.headings.is_empty();
+        let side = match self.side {
+            Side::Previews if pages => Side::Previews,
+            Side::Contents if contents => Side::Contents,
+            _ => Side::Files,
+        };
         let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin { left: 8, right: 4, top: 4, bottom: 8 });
         egui::SidePanel::left("files").frame(frame).default_width(250.0).show_separator_line(false).show(ctx, |ui| {
+            if pages || contents {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (to, words, has) in [(Side::Files, "Files", true), (Side::Previews, "Pages", pages), (Side::Contents, "Contents", contents)] {
+                        let on = side == to;
+                        let text = RichText::new(words).size(13.0).color(if on { self.theme.accent } else { self.theme.dim });
+                        let fill = if on { self.theme.accent.gamma_multiply(0.16) } else { Color32::TRANSPARENT };
+                        if has && ui.add(egui::Button::new(text).fill(fill)).clicked() {
+                            self.side = to;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if side != Side::Files
+                && let Some(loaded) = self.loaded.take()
+            {
+                match &loaded.doc {
+                    Doc::Pages(p) if side == Side::Previews => self.previews(ui, p),
+                    doc => self.contents(ui, doc),
+                }
+                self.loaded = Some(loaded);
+                return;
+            }
             let row = 30.0;
             ScrollArea::vertical().auto_shrink(false).show_rows(ui, row, self.siblings.len(), |ui, range| {
                 for i in range {
@@ -729,7 +1002,9 @@ impl Viewer {
                 ui.add_space(8.0);
                 let mut facts: Vec<(String, String)> = Vec::new();
                 facts.push(("Name".into(), self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()));
-                if let Some(folder) = self.path.parent() {
+                if let Some(back) = self.back.last() {
+                    facts.push(("Inside".into(), back.path.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+                } else if let Some(folder) = self.path.parent() {
                     facts.push(("Folder".into(), folder.to_string_lossy().into_owned()));
                 }
                 if let Ok(meta) = std::fs::metadata(&self.path) {
@@ -747,6 +1022,9 @@ impl Viewer {
                     ui.add_space(5.0);
                 }
                 ui.add_space(8.0);
+                if !self.back.is_empty() {
+                    return;
+                }
                 if ui.button("Copy path").clicked() {
                     acts.push(Act::CopyPath);
                 }
@@ -782,6 +1060,7 @@ impl Viewer {
         }
         let note = self.loaded.as_ref().and_then(|l| l.note.clone());
         let message = self.message.as_ref().filter(|m| m.1.elapsed() < Duration::from_secs(3)).map(|m| m.0.clone());
+        let message = self.busy.clone().or(message);
         let frame = Frame::new().fill(self.theme.surface).inner_margin(Margin::symmetric(14, 5));
         egui::TopBottomPanel::bottom("bottom").frame(frame).show_separator_line(false).show(ctx, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -820,6 +1099,7 @@ impl Viewer {
             Doc::Media(m) => self.media(ui, m, &loaded.facts, acts),
             Doc::Mesh(m) => self.mesh(ui, m),
             Doc::Bytes(b) => self.bytes(ui, b),
+            Doc::Locked { wrong } => self.locked(ui, *wrong, acts),
         }
         self.loaded = Some(loaded);
     }
@@ -876,7 +1156,9 @@ impl Viewer {
         let fit = (room.x / size.x).min(room.y / size.y).min(if p.ink { 1.5 } else { 1.0 }).max(0.001);
         self.view.width = fit;
         let zoom = if self.view.zoom == 0.0 { fit } else { self.view.zoom };
-        self.hold(ui, &response, rect.center(), zoom);
+        if self.view.crop.is_none() {
+            self.hold(ui, &response, rect.center(), zoom);
+        }
         let place = Rect::from_center_size(rect.center() + self.view.pan, size * zoom);
         let tint = if p.ink { self.theme.ink } else { Color32::WHITE };
         let uv = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
@@ -888,16 +1170,23 @@ impl Viewer {
         }
         mesh.indices = vec![0, 1, 2, 0, 2, 3];
         ui.painter_at(rect).add(mesh);
+        self.crop_frame(ui, &response, place);
     }
 
     fn pages(&mut self, ui: &mut Ui, p: &crate::pages::Pages) {
-        for (page, scale, image) in p.ready.try_iter() {
+        for pages::Answer { page, scale, small, what: image } in p.ready.try_iter() {
+            if small {
+                let load = |i| ui.ctx().load_texture(format!("preview{page}"), i, TextureOptions::LINEAR);
+                self.view.previews.extend(image.map(|i| (page, load(i))));
+                continue;
+            }
             self.view.asked.remove(&page);
             self.view.scales.insert(page, scale);
             if let Some(image) = image {
                 self.view.textures.insert(page, ui.ctx().load_texture(format!("page{page}"), image, TextureOptions::LINEAR));
             }
         }
+        self.words(ui.ctx(), p);
         const GAP: f32 = 14.0;
         let widest = p.sizes.iter().map(|s| s[0]).fold(1.0, f32::max);
         let fit = ((ui.available_width() - 40.0) / widest).clamp(0.05, 1.6);
@@ -921,13 +1210,25 @@ impl Viewer {
             let next = zoom_page_offset(self.view.scroll, self.view.scroll_view, &p.sizes, GAP, self.view.scroll_scale, zoom);
             area = area.scroll_offset(next);
         }
+        if self.view.scroll_view == Vec2::ZERO {
+            (self.view.scroll_view, self.view.scroll_scale) = (ui.available_size(), zoom);
+        }
+        if let Some((page, points)) = self.jump_to(p) {
+            area = area.vertical_scroll_offset((tops[page] + points * zoom - if points == 0.0 { GAP } else { 0.0 }).max(0.0));
+        }
+        // a finger scrolls, a mouse chooses words
+        let touch = ui.input(|i| i.any_touches());
+        let mut places = Vec::new();
         let mut seen_size = self.view.scroll_view;
         let out = area.show_viewport(ui, |ui, seen| {
             seen_size = seen.size();
             scroll_keys(ui);
             let space = vec2(whole.x.max(ui.available_width()), whole.y);
-            let (all, _) = ui.allocate_exact_size(space, Sense::hover());
+            let sense = if touch || p.words.is_none() { Sense::hover() } else { Sense::click_and_drag() };
+            let (all, response) = ui.allocate_exact_size(space, sense);
             let first = tops.partition_point(|t| *t < seen.top()).saturating_sub(1);
+            let above = (seen.top() - tops[first]) / (p.sizes[first][1] * zoom).max(1.0);
+            self.view.place = first as f64 + above.clamp(0.0, 0.99) as f64;
             self.view.page = tops.partition_point(|t| *t < seen.center().y).saturating_sub(1);
             for (i, top) in tops.iter().enumerate().skip(first) {
                 if *top > seen.bottom() {
@@ -940,8 +1241,11 @@ impl Viewer {
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(t.id(), place, uv, Color32::WHITE);
                 }
+                self.marks(ui, i, place, zoom);
+                places.push((i, place));
                 keep.insert(i);
             }
+            self.choose(ui, &response, &places, zoom);
             keep.insert(first.saturating_sub(1));
             keep.extend(keep.iter().max().map(|l| (l + 1).min(tops.len() - 1)));
         });
@@ -953,7 +1257,10 @@ impl Viewer {
             let drawn = self.view.scales.get(i).is_some_and(|s| (s / want - 1.0).abs() < 0.05);
             if !drawn && !self.view.asked.contains_key(i) {
                 self.view.asked.insert(*i, want);
-                p.request(*i, want, ui.ctx());
+                p.request(*i, want, false, ui.ctx());
+            }
+            if let Some(words) = p.words.as_ref().filter(|_| self.view.words_asked.insert(*i)) {
+                words.request(*i, ui.ctx());
             }
         }
         // far pages give their memory back
@@ -1419,7 +1726,9 @@ impl Viewer {
         }
         let row = self.text_size * 2.1;
         let mut area = ScrollArea::vertical().auto_shrink(false);
-        if let Some(go) = self.view.go.take() {
+        if let Some(start) = self.view.start.take() {
+            area = area.vertical_scroll_offset(start);
+        } else if let Some(go) = self.view.go.take() {
             if let Some(at) = seen.iter().position(|i| *i == go) {
                 area = area.vertical_scroll_offset((at as f32 * row - ui.available_height() / 3.0).max(0.0));
             }
@@ -1436,7 +1745,7 @@ impl Viewer {
             for i in &seen[range] {
                 let e = &entries[*i];
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), row), Sense::click());
-                if response.hovered() && (here || e.folder) {
+                if response.hovered() {
                     ui.painter().rect_filled(rect.shrink2(vec2(6.0, 0.0)), self.round(), self.theme.hover);
                 }
                 self.mark(ui, rect, *i);
@@ -1461,7 +1770,9 @@ impl Viewer {
                 if response.clicked() {
                     if here {
                         acts.push(Act::Open(self.path.join(&e.name)));
-                    } else if e.folder && !self.view.closed.remove(i) {
+                    } else if !e.folder {
+                        acts.push(Act::Member(*i));
+                    } else if !self.view.closed.remove(i) {
                         self.view.closed.insert(*i);
                     }
                 }
@@ -1753,6 +2064,7 @@ impl Viewer {
 
 impl eframe::App for Viewer {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.remember();
         self.awake.set(false);
         if let (Some(p), Some(gl)) = (self.player.take(), gl) {
             p.close(gl);
@@ -1768,14 +2080,15 @@ impl eframe::App for Viewer {
             }
             if path == self.path {
                 self.loaded = Some(loaded);
+                self.resume();
                 self.search();
                 self.look_ahead(ctx);
             } else {
                 self.ahead = Some((path, loaded));
             }
         }
-        for words in self.notice_receive.try_iter().collect::<Vec<_>>() {
-            self.say(words);
+        for news in self.notice_receive.try_iter().collect::<Vec<_>>() {
+            self.news(ctx, news);
         }
         if let Some(trouble) = self.player.as_mut().and_then(Player::update) {
             self.say(format!("It could not be played: {trouble}"));
@@ -1792,7 +2105,8 @@ impl eframe::App for Viewer {
         if let Some(path) = dropped {
             self.open(ctx, path);
         }
-        if let Some(since) = self.show {
+        // not while the picture is worked on
+        if let Some(since) = self.show.filter(|_| self.view.crop.is_none() && self.dialog.is_none()) {
             let left = Duration::from_secs(4).saturating_sub(since.elapsed());
             if left.is_zero() {
                 self.show = Some(Instant::now());
@@ -1817,10 +2131,12 @@ impl eframe::App for Viewer {
                 self.side_list(ctx, &mut acts);
             }
         }
+        self.crop_bar(ctx, &mut acts);
         if self.info {
             self.details(ctx, &mut acts);
         }
         egui::CentralPanel::default().frame(Frame::new().fill(self.theme.paper)).show(ctx, |ui| self.content(ui, &mut acts));
+        self.ask(ctx);
         for act in acts {
             self.act(ctx, act);
         }

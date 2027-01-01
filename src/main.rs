@@ -1,10 +1,11 @@
-//! Toren Viewer: opens almost any file, read-only, in one window.
+//! Toren Viewer: opens almost any file in one window.
 
 mod app;
 mod apps;
 mod archive;
 mod awake;
 mod doc;
+mod files;
 mod html;
 mod markdown;
 mod media;
@@ -12,6 +13,7 @@ mod mesh;
 mod office;
 mod pages;
 mod picture;
+mod places;
 mod player;
 mod sound;
 mod table;
@@ -22,7 +24,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-const USAGE: &str = "Usage: toren-viewer [--play] FILE\n\n  --play      start a video or sound at once\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in the default app.\nVideo and sound: Space play or pause, left/right 5 seconds, up/down volume, M mute.\nCtrl+left/right always changes the file.";
+const USAGE: &str = "Usage: toren-viewer [--play] FILE\n\n  --play      start a video or sound at once\n  --version   print the version\n  --help      print this\n\nKeys: arrows next/previous file, Space or Esc close, + - 0 zoom, F fullscreen,\nR rotate, S slideshow, I details, B files, Ctrl+F find, U source,\nEnter open in another app, C crop, Ctrl+P print,\nCtrl+E extract an archive, F2 rename, Delete move to the trash.\nVideo and sound: Space play or pause, left/right 5 seconds, up/down volume, M mute.\nCtrl+left/right always changes the file.";
 
 fn main() -> eframe::Result<()> {
     let mut path = None;
@@ -52,9 +54,16 @@ fn main() -> eframe::Result<()> {
         let loaded = doc::load(&path);
         let mut summary = loaded.summary();
         if let doc::Doc::Pages(p) = &loaded.doc {
-            p.request(0, 1.0, &egui::Context::default());
-            let drawn = p.ready.recv().ok().and_then(|r| r.2);
+            p.request(0, 1.0, false, &egui::Context::default());
+            let drawn = p.ready.recv().ok().and_then(|r| r.what);
             summary += &drawn.map_or("; not drawn".into(), |i| format!("; first page {}x{}", i.size[0], i.size[1]));
+            if let Some(words) = &p.words {
+                words.request(0, &egui::Context::default());
+                let words = words.ready.recv().ok().and_then(|r| r.what).unwrap_or_default();
+                summary += &format!("; words: {}", pages::plain(&words).replace('\n', " "));
+            }
+            let contents = p.contents.iter().map(|c| format!("{}{} p{}", "-".repeat(c.depth), c.title, c.page + 1));
+            summary += &format!("; contents: {}", contents.collect::<Vec<_>>().join(", "));
         }
         println!("{}\t{summary}", loaded.doc.kind());
         return Ok(());

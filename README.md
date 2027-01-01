@@ -1,6 +1,6 @@
 # Toren Viewer
 
-Opens almost any file, read-only, in one window. Made for [Toren Linux](https://github.com/Toren-Linux/Toren-Linux); works on any Linux desktop.
+Opens almost any file in one window. It never writes to the file it shows: changed pictures are saved as copies. Made for [Toren Linux](https://github.com/Toren-Linux/Toren-Linux); works on any Linux desktop.
 
     toren-viewer FILE
 
@@ -22,6 +22,15 @@ Opens almost any file, read-only, in one window. Made for [Toren Linux](https://
 
 Documents are shown as readable text with their headings, tables and pictures, not with their exact page layout.
 
+## What it can do with them
+
+- **PDF**: find, select and copy words; previews of the pages and the table of contents at the side; asks for the password of a locked file.
+- **Archives**: open a file inside without unpacking the rest, or extract everything to a new folder (with bsdtar).
+- **Pictures**: crop and turn into a copy, set as wallpaper (on Toren), and the camera, lens, time and place of a photo in the details.
+- **Any file**: rename, or move to the trash (with gio).
+- **Print** PDFs and pictures (with CUPS).
+- Long documents and videos open where they were left. The places are kept in `~/.local/state/toren-viewer/places.json`.
+
 ## Keys
 
 | Key | Does |
@@ -33,9 +42,16 @@ Documents are shown as readable text with their headings, tables and pictures, n
 | R S P | Rotate, slideshow, play or pause |
 | Ctrl+Page Up, Ctrl+Page Down | Previous or next sheet |
 | U | Source of Markdown and HTML |
-| I B | Details, files in the folder |
+| I B | Details; files, pages and contents at the side |
 | F | Full screen |
 | Ctrl+K, Ctrl+Shift+C | Copy the content, copy the path |
+| Ctrl+C | Copy the selected words of a PDF |
+| C | Crop a picture; Enter saves the copy |
+| Ctrl+S | Save a turned picture as a copy |
+| Ctrl+E | Extract an archive |
+| Ctrl+P | Print |
+| F2, Delete | Rename, move to the trash |
+| Backspace | From a file in an archive back to the archive |
 | Enter | Open in another app |
 | Space, Esc | Close |
 | Ctrl+← Ctrl+→ | Previous or next file, also while something plays |
